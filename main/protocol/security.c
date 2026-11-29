@@ -87,7 +87,7 @@ int protocol_security_decrypt_rsa(uint8_t *input, size_t input_length, uint8_t *
 }
 
 int protocol_security_verify(uint8_t *data, int passkey, int input_length,
-                             uint8_t *output_hash)
+                             uint8_t *output_hash, bool versioned_message)
 {
     int64_t system_time = esp_timer_get_time();
     uint8_t output[128] = { 0 };
@@ -95,7 +95,7 @@ int protocol_security_verify(uint8_t *data, int passkey, int input_length,
     uint8_t hash_temp[64] = { 0 };
     uint8_t hash[32] = { 0 };
     uint8_t output_hash_temp[64] = { 0 };
-    // Unset is considered as v0.2.0.0 for backward compatibility
+    // Unset means "no version field in the message", which only 0.2 clients do
     uint8_t current_client_version[4] = { 0, 2, 0, 0 };
     uint8_t *aes;
     int key_length;
@@ -123,10 +123,16 @@ int protocol_security_verify(uint8_t *data, int passkey, int input_length,
     {
         // 0x00, SHA(SHA(Public key), SHA(Passkey)), Trust key, AES, Client version (v0.2 if unset), Timestamp
 
-        if (output_length == 93)
-            memcpy(current_client_version, &output[81], 4);
+        // 89 bytes: no version field (0.2), 93 bytes or more: version at [81]
+        bool has_version = output_length > 89;
+        VERIFY_ERROR_CHECK(output_length != 89 && output_length < 93,
+                           "Invalid verification message length");
+        VERIFY_ERROR_CHECK(has_version != versioned_message,
+                           "Verification message does not match the attribute set");
+        if (has_version)
+            memcpy(current_client_version, &output[output_length - 12], 4);
         else
-            VERIFY_ERROR_CHECK(output_length != 89, "Invalid verification message length");
+            memcpy(current_client_version, (uint8_t[]) { 0, 2, 0, 0 }, 4);
 
         VERIFY_ERROR_CHECK(protocol_ble_compare_native_version(current_client_version) > 0 ||
             protocol_ble_compare_versions(current_client_version, (uint8_t[])
@@ -154,10 +160,16 @@ int protocol_security_verify(uint8_t *data, int passkey, int input_length,
     {
         // 0x00, SHA(SHA(Public key), SHA(Trust key)), AES, Client version (v0.2 if unset), Timestamp
 
-        if (output_length == 77)
-            memcpy(current_client_version, &output[65], 4);
+        // 73 bytes: no version field (0.2), 77 bytes or more: version at [65]
+        bool has_version = output_length > 73;
+        VERIFY_ERROR_CHECK(output_length != 73 && output_length < 77,
+                           "Invalid verification message length");
+        VERIFY_ERROR_CHECK(has_version != versioned_message,
+                           "Verification message does not match the attribute set");
+        if (has_version)
+            memcpy(current_client_version, &output[output_length - 12], 4);
         else
-            VERIFY_ERROR_CHECK(output_length != 73, "Invalid verification message length");
+            memcpy(current_client_version, (uint8_t[]) { 0, 2, 0, 0 }, 4);
 
         VERIFY_ERROR_CHECK(protocol_ble_compare_native_version(current_client_version) > 0 ||
             protocol_ble_compare_versions(current_client_version, (uint8_t[])

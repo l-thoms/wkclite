@@ -5,6 +5,7 @@
 #include "psa/crypto.h"
 #include "security.h"
 #include "command_parser.h"
+#include "ble.h"
 #include "cJSON.h"
 #include "host/ble_gatt.h"
 #include "host/ble_uuid.h"
@@ -16,13 +17,19 @@
 #include "shortcut.h"
 #include "quicksettings.h"
 
+// Every response gets its own mbuf: sending consumes it (notification and
+// indication alike) and some handlers reply more than once.
 #define WKC_NOTIFY_SINGLE(result) do { \
     int notify_length; \
     uint8_t *notify_packed = wkc_command_pack((uint8_t[]) { result }, 1, &notify_length); \
     if (notify_packed) \
     { \
-        os_mbuf_append(notify_om, notify_packed, notify_length);  \
-        ble_gatts_notify_custom(conn_handle, attr_handle, notify_om); \
+        struct os_mbuf *notify_om = ble_hs_mbuf_att_pkt(); \
+        if (notify_om != NULL) \
+        { \
+            os_mbuf_append(notify_om, notify_packed, notify_length); \
+            protocol_ble_send_response(conn_handle, attr_handle, notify_om); \
+        } \
         free(notify_packed); \
     } \
 } while(0)
@@ -123,10 +130,8 @@ uint8_t *wkc_command_pack(uint8_t *command, int length, int *output_length)
 int wkc_write_command(uint16_t conn_handle, uint16_t attr_handle,
     uint8_t* command, int length, ui_shell_t *shell)
 {
-    struct os_mbuf *notify_om = ble_hs_mbuf_att_pkt();
     if(length == 0)
     {
-        os_mbuf_free_chain(notify_om);
         WKC_NOTIFY_SINGLE(1);
         return 0;
     }
@@ -195,7 +200,6 @@ int wkc_write_command(uint16_t conn_handle, uint16_t attr_handle,
         }
         break;
     }
-    os_mbuf_free_chain(notify_om);
     return ret;
 }
 

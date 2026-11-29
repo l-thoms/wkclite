@@ -31,12 +31,41 @@ static void stop_advertise();
 
 #define DEVICE_MODEL "WKC Lite"
 
-#define GATT_SVC_UUID 0xA000
-#define GATT_CHR_SECURITY_UUID 0xA001   // Read: get public key; write: authenticate
-#define GATT_CHR_COMMAND_UUID  0xA002   // Read: get shortcuts; write: execute
-#define GATT_CHR_CHAT_UUID  0xA003   // Read: get shortcuts; write: execute
-// 0x3b1e stands for 'WKC' (22*26^2+10*26+2=15134=0x3b1e)
+// The 16-bit attribute set is kept for clients up to 0.2 only; 0.3+ uses the
+// 128-bit set below to fit the BLE specification. A client may only use the set
+// that belongs to the version it reports during authentication.
+#define GATT_SVC_UUID_LEGACY 0xA000
+#define GATT_CHR_SECURITY_UUID_LEGACY 0xA001   // Read: get public key; write: authenticate
+#define GATT_CHR_COMMAND_UUID_LEGACY  0xA002   // Read: get shortcuts; write: execute
+
+// 0.3+ attribute set. NimBLE takes UUID128 little-endian (BLE wire order), which
+// is also the byte order used by the advertising service data field.
+#define GATT_SVC_UUID128_BYTES \
+    0xd7, 0x57, 0x2f, 0x23, 0xcb, 0xf7, 0x5d, 0xb8, \
+    0x47, 0x4d, 0xfe, 0x97, 0x9e, 0x29, 0x0a, 0xd8
+static const uint8_t gatt_svc_uuid128_bytes[16] = { GATT_SVC_UUID128_BYTES };
+static const ble_uuid128_t gatt_svc_uuid128 = BLE_UUID128_INIT(GATT_SVC_UUID128_BYTES);
+static const ble_uuid128_t gatt_chr_security_uuid128 = BLE_UUID128_INIT(
+    0x55, 0x88, 0x4e, 0xe9, 0x98, 0xa8, 0xf9, 0x97,
+    0x1f, 0x47, 0x38, 0x16, 0x0f, 0x5b, 0xef, 0x3a);
+static const ble_uuid128_t gatt_chr_command_uuid128 = BLE_UUID128_INIT(
+    0xd9, 0x61, 0x62, 0x38, 0x39, 0xb8, 0x52, 0x82,
+    0x30, 0x48, 0xba, 0xe7, 0x0d, 0x29, 0x13, 0x09);
+static const ble_uuid128_t gatt_chr_chat_uuid128 = BLE_UUID128_INIT(
+    0xba, 0xb0, 0x82, 0xf6, 0x5b, 0x51, 0xa1, 0xb2,
+    0x38, 0x45, 0x55, 0x65, 0x95, 0xfd, 0x3f, 0x2b);
+
+// 0x3b1e stands for 'WKC' (22*26^2+10*26+2=15134=0x3b1e). It is deprecated for
+// 0.3+ (the service UUID is the identification marker there) but still
+// advertised because 0.2 clients identify the device by this appearance.
 #define BLE_GAP_APPEARANCE 0x3b1e
+
+// Attribute set selected by the client version reported during authentication
+typedef enum
+{
+    BLE_SERVICE_SET_LEGACY = 0,
+    BLE_SERVICE_SET_MODERN = 1
+} ble_service_set_t;
 #define BLE_GAP_URI_PREFIX_HTTPS 0x17
 #define BLE_GAP_LE_ROLE_PERIPHERAL 0x00
 
@@ -371,6 +400,29 @@ static void temporary_device_remove(uint16_t conn_handle)
     xSemaphoreGive(ble_semaphore);
 }
 
+// A connection may only use the attribute set that belongs to the client
+// version it reported during authentication: clients up to 0.2 get the legacy
+// 16-bit set (which has no chat characteristic), 0.3+ get the 128-bit set.
+static ble_service_set_t ble_client_service_set()
+{
+    return protocol_ble_compare_versions(client_version, (uint8_t[]) { 0, 3, 0, 0 }) >= 0 ?
+           BLE_SERVICE_SET_MODERN : BLE_SERVICE_SET_LEGACY;
+}
+
+static bool ble_service_set_matches(const void *arg)
+{
+    return (ble_service_set_t)(uintptr_t)arg == ble_client_service_set();
+}
+
+static int ble_service_set_reject(struct ble_gatt_access_ctxt *ctxt)
+{
+    ESP_LOGE("WKC_BLE", "Client %d.%d.%d is not allowed to use this attribute set",
+             client_version[0], client_version[1], client_version[2]);
+    return ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR ? BLE_ATT_ERR_READ_NOT_PERMITTED :
+           ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR ? BLE_ATT_ERR_WRITE_NOT_PERMITTED :
+           BLE_ATT_ERR_UNLIKELY;
+}
+
 static int gatt_svr_security_access(uint16_t conn_handle, uint16_t attr_handle,
                                     struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
@@ -424,7 +476,9 @@ static int gatt_svr_security_access(uint16_t conn_handle, uint16_t attr_handle,
             }
             else if (passkey >= 0 &&
                      protocol_security_verify(om_data, passkey, om_length,
-                     &notify_rc[1]) == 0)
+                     &notify_rc[1],
+                     (ble_service_set_t)(uintptr_t)arg == BLE_SERVICE_SET_MODERN) == 0 &&
+                     ble_service_set_matches(arg))
             {
                 temporary_device_remove(conn_handle);
                 ui_shell_show_toast(current_shell,
@@ -440,6 +494,9 @@ static int gatt_svr_security_access(uint16_t conn_handle, uint16_t attr_handle,
             }
             else
             {
+                ESP_LOGE("WKC_BLE", "Verification failed (client version %d.%d.%d, set %d)",
+                         client_version[0], client_version[1], client_version[2],
+                         (int)(uintptr_t)arg);
                 ui_shell_show_toast(current_shell,
                     wkc_translations_get_string("ble_verification_failed"), 5);
                 passkey = -1;
@@ -465,8 +522,8 @@ static int gatt_svr_security_access(uint16_t conn_handle, uint16_t attr_handle,
             {
                 os_mbuf_append(notify_om, &rc, 1);
             }
+            // ble_gatts_notify_custom() consumes the mbuf in every case
             ble_gatts_notify_custom(conn_handle, attr_handle, notify_om);
-            os_mbuf_free_chain(notify_om);
 
             // Disconnect after failed
             if (rc)
@@ -489,6 +546,8 @@ static int gatt_svr_security_access(uint16_t conn_handle, uint16_t attr_handle,
 static int gatt_svr_command_access(uint16_t conn_handle, uint16_t attr_handle,
                                struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
+    if (!ble_service_set_matches(arg))
+        return ble_service_set_reject(ctxt);
     int rc;
     struct os_mbuf *om = ctxt->om;
     switch (ctxt->op)
@@ -606,6 +665,8 @@ static char *read_peer_name(uint16_t conn_handle)
 static int gatt_svr_chat_access(uint16_t conn_handle, uint16_t attr_handle,
                                struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
+    if (!ble_service_set_matches(arg))
+        return ble_service_set_reject(ctxt);
     int rc = 0;
     struct os_mbuf *om = ctxt->om;
     int om_length = os_mbuf_len(om);
@@ -680,7 +741,7 @@ static int gatt_svr_chat_access(uint16_t conn_handle, uint16_t attr_handle,
                 ble_gatts_notify_custom(conn_handle, attr_handle, notify_om);
                 ble_gap_terminate(conn_handle, 0x05);
             }
-            os_mbuf_free_chain(notify_om);
+            // ble_gatts_notify_custom() consumes the mbuf in every case
         }
         break;
         default:
@@ -772,12 +833,13 @@ static int set_adv_fields()
 
     // The connectable set has to stay within a single advertising PDU, so its
     // manufacturer data is only an excerpt that fits next to the mandatory AD
-    // structures (flags, complete name, appearance and LE role). The 2-byte AD
-    // header of every manufacturer data structure is accounted for separately,
-    // one per block.
+    // structures (flags, complete name, appearance, service data and LE role).
+    // The 2-byte AD header of every manufacturer data structure is accounted for
+    // separately, one per block.
     int device_name_length = (int)strlen(profile->device_name);
     int conn_overhead = 3 /* flags */ + (2 + device_name_length) +
-                        4 /* appearance */ + 3 /* LE role */;
+                        4 /* appearance */ + 18 /* service data UUID128 */ +
+                        3 /* LE role */;
     int conn_mfg_limit = ADV_CONN_MAX_DATA_LEN - conn_overhead;
     if (conn_mfg_limit < 6)
         conn_mfg_limit = 6;
@@ -846,7 +908,7 @@ static int set_adv_fields()
              mfg_stream_length, ext_adv_calc_mfg_data_size(), main_boundary,
              main_block_count, full_block_count);
 
-    ble_ext_adv_item_t ext_adv_items[4 + ADV_MFG_BLOCK_MAX];
+    ble_ext_adv_item_t ext_adv_items[5 + ADV_MFG_BLOCK_MAX];
     int item_count = 0;
     {
         ext_adv_items[item_count++] = (ble_ext_adv_item_t) {
@@ -859,10 +921,18 @@ static int set_adv_fields()
             .data_length = strlen(profile->device_name),
             .data = (uint8_t*)profile->device_name
         };
+        // Two identification markers are advertised at the same time: the
+        // appearance is what 0.2 clients look for, 0.3+ look for the service UUID
+        // in the service data field
         ext_adv_items[item_count++] = (ble_ext_adv_item_t) {
             .data_type = BLE_HS_ADV_TYPE_APPEARANCE,
             .data_length = 2,
             .data = (uint8_t*)&appearance
+        };
+        ext_adv_items[item_count++] = (ble_ext_adv_item_t) {
+            .data_type = BLE_HS_ADV_TYPE_SVC_DATA_UUID128,
+            .data_length = 16,
+            .data = (uint8_t*)gatt_svc_uuid128_bytes
         };
         ext_adv_items[item_count++] = (ble_ext_adv_item_t) {
             .data_type = BLE_HS_ADV_TYPE_LE_ROLE,
@@ -1048,6 +1118,7 @@ void protocol_ble_notify_update(wkc_category_t category, wkc_notify_type_t type,
     bool legacy = protocol_ble_compare_versions(client_version, (uint8_t[]) { 0, 3, 0, 0 }) < 0;
     if (legacy && bypass_legacy) return;
     struct os_mbuf *notify_om = ble_hs_mbuf_att_pkt();
+    if (!notify_om) return;
 
     uint8_t *update_request_raw = calloc((name == NULL ? 0 : strlen(name)) + 3 - legacy, 1);
     uint8_t *update_request_packed = NULL;
@@ -1065,19 +1136,59 @@ void protocol_ble_notify_update(wkc_category_t category, wkc_notify_type_t type,
         goto notify_update_end;
 
     os_mbuf_append(notify_om, update_request_packed, update_request_length);
-    uint16_t command_attr_handle;
-    ble_uuid16_t svc_uuid = BLE_UUID16_INIT(GATT_SVC_UUID);
-    ble_uuid16_t chr_uuid = BLE_UUID16_INIT(GATT_CHR_COMMAND_UUID);
-    ble_gatts_find_chr(&svc_uuid.u, &chr_uuid.u,
-                      NULL,  &command_attr_handle);
-    ble_gatts_notify_custom(current_handle, command_attr_handle, notify_om);
+    // 0.2 clients use the legacy 16-bit command characteristic (notify), 0.3+
+    // use the 128-bit one, whose notification mode is indicate
+    uint16_t command_attr_handle = 0;
+    int send_rc;
+    if (legacy)
+    {
+        ble_uuid16_t svc_uuid = BLE_UUID16_INIT(GATT_SVC_UUID_LEGACY);
+        ble_uuid16_t chr_uuid = BLE_UUID16_INIT(GATT_CHR_COMMAND_UUID_LEGACY);
+        ble_gatts_find_chr(&svc_uuid.u, &chr_uuid.u, NULL, &command_attr_handle);
+        if (command_attr_handle == 0)
+        {
+            ESP_LOGE("WKC_BLE", "Legacy command characteristic not found.");
+            goto notify_update_end;
+        }
+        send_rc = ble_gatts_notify_custom(current_handle, command_attr_handle, notify_om);
+    }
+    else
+    {
+        ble_gatts_find_chr(&gatt_svc_uuid128.u, &gatt_chr_command_uuid128.u, NULL,
+                           &command_attr_handle);
+        if (command_attr_handle == 0)
+        {
+            ESP_LOGE("WKC_BLE", "Command characteristic not found.");
+            goto notify_update_end;
+        }
+        send_rc = ble_gatts_indicate_custom(current_handle, command_attr_handle, notify_om);
+    }
+    // Both calls consume the mbuf regardless of the result
+    notify_om = NULL;
+    if (send_rc)
+        ESP_LOGE("WKC_BLE", "Failed to send update: %d", send_rc);
 
     notify_update_end:
     if (update_request_raw)
         free(update_request_raw);
     if (update_request_packed)
         free(update_request_packed);
-    os_mbuf_free_chain(notify_om);
+    if (notify_om)
+        os_mbuf_free_chain(notify_om);
+}
+
+// Sends a response over the command characteristic the client used. 0.2 clients
+// get a notification on the legacy characteristic, 0.3+ an indication on the
+// 128-bit one (which is indicate-only). The mbuf is consumed in every case.
+int protocol_ble_send_response(uint16_t conn_handle, uint16_t attr_handle,
+                               struct os_mbuf *om)
+{
+    uint16_t modern_attr_handle = 0;
+    ble_gatts_find_chr(&gatt_svc_uuid128.u, &gatt_chr_command_uuid128.u, NULL,
+                       &modern_attr_handle);
+    if (modern_attr_handle != 0 && attr_handle == modern_attr_handle)
+        return ble_gatts_indicate_custom(conn_handle, attr_handle, om);
+    return ble_gatts_notify_custom(conn_handle, attr_handle, om);
 }
 
 void protocol_ble_notify_update_command(wkc_category_t category, const char *name)
@@ -1134,25 +1245,49 @@ void protocol_ble_disconnect_current()
 }
 
 static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
+    // 0.3+ attribute set: 128-bit UUIDs, the command characteristic indicates
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
-        .uuid = BLE_UUID16_DECLARE(GATT_SVC_UUID),
+        .uuid = &gatt_svc_uuid128.u,
         .characteristics = (struct ble_gatt_chr_def[]) {
             {
-                .uuid = BLE_UUID16_DECLARE(GATT_CHR_SECURITY_UUID),
+                .uuid = &gatt_chr_security_uuid128.u,
                 .access_cb = gatt_svr_security_access,
+                .arg = (void*)BLE_SERVICE_SET_MODERN,
                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_NOTIFY,
             },
             {
-                .uuid = BLE_UUID16_DECLARE(GATT_CHR_COMMAND_UUID),
+                .uuid = &gatt_chr_command_uuid128.u,
                 .access_cb = gatt_svr_command_access,
+                .arg = (void*)BLE_SERVICE_SET_MODERN,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_INDICATE,
+            },
+            {
+                .uuid = &gatt_chr_chat_uuid128.u,
+                .access_cb = gatt_svr_chat_access,
+                .arg = (void*)BLE_SERVICE_SET_MODERN,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_NOTIFY,
+            },
+            { 0 }
+        }
+    },
+    // Clients up to 0.2 only: legacy 16-bit UUID set, no chat characteristic
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = BLE_UUID16_DECLARE(GATT_SVC_UUID_LEGACY),
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            {
+                .uuid = BLE_UUID16_DECLARE(GATT_CHR_SECURITY_UUID_LEGACY),
+                .access_cb = gatt_svr_security_access,
+                .arg = (void*)BLE_SERVICE_SET_LEGACY,
                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_NOTIFY,
             },
             {
-                .uuid = BLE_UUID16_DECLARE(GATT_CHR_CHAT_UUID),
-                .access_cb = gatt_svr_chat_access,
+                .uuid = BLE_UUID16_DECLARE(GATT_CHR_COMMAND_UUID_LEGACY),
+                .access_cb = gatt_svr_command_access,
+                .arg = (void*)BLE_SERVICE_SET_LEGACY,
                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_NOTIFY,
-},
+            },
             { 0 }
         }
     }, { 0 }
