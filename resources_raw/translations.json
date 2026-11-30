@@ -486,6 +486,11 @@
         "zh_cn": "验证失败",
         "zh_tw": "驗證失敗"
     },
+    "ble_chat_verification_success": {
+        "en_us": "Chat verification successed",
+        "zh_cn": "对话验证成功",
+        "zh_tw": "對話驗證成功"
+    },
     "ble_device_disconnected": {
         "en_us": "Device disconnected",
         "zh_cn": "设备断开连接",

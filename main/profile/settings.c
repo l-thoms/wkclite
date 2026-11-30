@@ -358,3 +358,8 @@ uint8_t *wkc_chat_only_storage_get_current()
 {
     return (uint8_t*)current_chat_only_storage;
 }
+
+void wkc_settings_refresh_chat_passkey()
+{
+    current_settings.chat_passkey = esp_random() % (int)1e6;
+}

@@ -462,8 +462,10 @@ uint8_t protocol_quicksettings_write(char *command)
         }
         else if (strcmp(child->string, "chat_passkey") == 0)
         {
-            settings->chat_passkey = esp_random() % (int)1e6;
+            wkc_settings_refresh_chat_passkey();
             protocol_quicksettings_update();
+            if (ui_shell_get_popup(ui_shell_get_current())->type == UI_PAGE_TYPE_OFFLINE_MENU)
+                ui_shell_refresh(ui_shell_get_current());
             protocol_ble_notify_update_command(WKC_CATEGORY_SETTINGS, "chat_passkey");
             ret = 0;
         }

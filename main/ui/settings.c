@@ -244,7 +244,7 @@ static void ui_settings_chat_status_action(ui_menu_item_t *item, ui_page_t *page
 static void ui_settings_chat_passkey_action(ui_menu_item_t *item, ui_page_t *page)
 {
     wkc_settings_t *settings = wkc_settings_get_current();
-    settings->chat_passkey = esp_random() % (int)1e06;
+    wkc_settings_refresh_chat_passkey();
     if (item->options != NULL && item->count > 0)
     {
         char buffer[16];

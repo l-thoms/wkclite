@@ -525,11 +525,8 @@ static int gatt_svr_security_access(uint16_t conn_handle, uint16_t attr_handle,
             // ble_gatts_notify_custom() consumes the mbuf in every case
             ble_gatts_notify_custom(conn_handle, attr_handle, notify_om);
 
-            // Disconnect after failed
             if (rc)
-            {
                 ble_gap_terminate(conn_handle, 0x05);
-            }
         }
         break;
         default:
@@ -662,11 +659,16 @@ static char *read_peer_name(uint16_t conn_handle)
     return rc ? NULL : current_peer_name_ctx.name;
 }
 
+
 static int gatt_svr_chat_access(uint16_t conn_handle, uint16_t attr_handle,
                                struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
-    if (!ble_service_set_matches(arg))
-        return ble_service_set_reject(ctxt);
+    // No attribute-set gate here on purpose: the chat characteristic exists only
+    // in the 0.3+ set, and a chat client authenticates through this very
+    // characteristic instead of the security characteristic, carrying its own
+    // client version inside every message. Gating it with the version of the
+    // full-access client would reject chat clients while no full-access client
+    // is connected (e.g. verifying the chat code in the limited chat state).
     int rc = 0;
     struct os_mbuf *om = ctxt->om;
     int om_length = os_mbuf_len(om);
@@ -693,6 +695,7 @@ static int gatt_svr_chat_access(uint16_t conn_handle, uint16_t attr_handle,
             if (protocol_chat_verify(conn_handle, settings->chat_status, om_data,
                 settings->chat_passkey, om_length, chat_data, &output_type) == 0)
             {
+                bool terminate = false;
                 switch (output_type)
                 {
                     case PROTOCOL_CHAT_MESSAGE:
@@ -723,22 +726,30 @@ static int gatt_svr_chat_access(uint16_t conn_handle, uint16_t attr_handle,
                             if (peer_name) free(peer_name);
                         }
                         os_mbuf_append(notify_om, (uint8_t[]) { 0 }, 1);
+                        terminate = true;
                         break;
                     case PROTOCOL_CHAT_VERIFICATION:
                         os_mbuf_append(notify_om, (const uint8_t*)chat_data, 45);
                         break;
                     default:
                         os_mbuf_append(notify_om, (uint8_t[]) { 0 }, 1);
+                        terminate = true;
                         break;
                 }
                 if (chat_data) free(chat_data);
-                ble_gatts_notify_custom(conn_handle, attr_handle, notify_om);
-                ble_gap_terminate(conn_handle, 0x16);
+                // Closed by the polling task after this response has been sent
+                int notify_rc = ble_gatts_notify_custom(conn_handle, attr_handle, notify_om);
+                if (notify_rc)
+                    ESP_LOGE("WKC_BLE", "Chat response not sent, reason: %d", notify_rc);
+                if (terminate)
+                    ble_gap_terminate(conn_handle, 0x05);
             }
             else
             {
                 os_mbuf_append(notify_om, (uint8_t[]) { 1 }, 1);
+                //temporary_device_request_disconnect(conn_handle);
                 ble_gatts_notify_custom(conn_handle, attr_handle, notify_om);
+                // Disconnect after failed
                 ble_gap_terminate(conn_handle, 0x05);
             }
             // ble_gatts_notify_custom() consumes the mbuf in every case

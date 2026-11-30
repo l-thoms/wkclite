@@ -10,6 +10,8 @@
 #include "security.h"
 #include "chat.h"
 #include "profile/settings.h"
+#include "profile/translations.h"
+#include "ui/shell.h"
 
 uint64_t chat_timestamp = 0;
 
@@ -90,7 +92,7 @@ psa_key_id_t protocol_chat_get_key_id_from_conn_handle(uint16_t conn_handle)
     {
         if (chat_sessions[i].conn_handle == conn_handle)
         {
-            return chat_sessions[i].conn_handle;
+            return chat_sessions[i].key_id;
         }
     }
     return PSA_KEY_ID_NULL;
@@ -175,6 +177,15 @@ int protocol_chat_verify(uint16_t conn_handle, wkc_chat_status_t status, uint8_t
 
         CHAT_ERROR_CHECK(memcmp(hash, &output[1], 32), "Passkey not match");
         wkc_chat_only_append_key(&output[33]);
+        wkc_settings_refresh_chat_passkey();
+        ui_shell_t *shell = ui_shell_get_current();
+        if (shell)
+        {
+            ui_shell_show_toast(ui_shell_get_current(),
+                wkc_translations_get_string("ble_chat_verification_success"), 5);
+            if (ui_shell_get_popup(ui_shell_get_current())->type == UI_PAGE_TYPE_OFFLINE_MENU)
+                ui_shell_refresh(ui_shell_get_current());
+        }
     }
     // Limited access phase 1
     // Both chat-only keys and full-control keys are allowed

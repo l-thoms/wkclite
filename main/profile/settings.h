@@ -52,3 +52,4 @@ int wkc_get_security_storage_length();
 int wkc_get_chat_only_storage_length();
 uint8_t *wkc_security_storage_get_current();
 uint8_t *wkc_chat_only_storage_get_current();
+void wkc_settings_refresh_chat_passkey();
