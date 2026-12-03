@@ -28,7 +28,7 @@ void ui_device_info_text_size_append(char *text, int *total_width, int *total_he
 {
     display_vector_t size;
     text_position_descriptor_t *descriptor = font_measure_text(text, DISPLAY_FORMAT_UNDEFINDED,
-                                             0, NULL, &size);
+                                             300, NULL, &size);
     *total_width = size.x > *total_width ? size.x : *total_width;
     *total_height += size.y;
     free(descriptor);
@@ -40,12 +40,12 @@ void ui_device_info_text_write_line(char *text, int draw_x, int *draw_y,
     display_vector_t size_raw, size_primary, size_secondary;
     int text_length;
     text_position_descriptor_t *descriptor_raw = font_measure_text(text,
-                               DISPLAY_FORMAT_UNDEFINDED, 0,
+                               DISPLAY_FORMAT_UNDEFINDED, 300,
                                &text_length, &size_raw);
     text_position_descriptor_t *descriptor_primary = font_measure_text(text, formats[0],
-                               0, NULL, &size_primary);
+                               300, NULL, &size_primary);
     text_position_descriptor_t *descriptor_secondary = font_measure_text(text, formats[1],
-                               0, NULL, &size_secondary);
+                               300, NULL, &size_secondary);
     display_vector_t draw_coordinate_primary = display_coordinate_compensation(draw_x, *draw_y,
                                                formats[0]);
     display_vector_t draw_coordinate_secondary = display_coordinate_compensation(draw_x, *draw_y,
@@ -67,6 +67,12 @@ void ui_device_info_text_write_line(char *text, int draw_x, int *draw_y,
     free(descriptor_secondary);
 }
 
+char* safe_char(char* input)
+{
+    if (input == NULL) return "";
+    else return input;
+}
+
 void ui_device_info_on_draw(ui_device_info_t *device_info, display_format_t* formats,
                             display_orientation_t orientation)
 {
@@ -85,14 +91,16 @@ void ui_device_info_on_draw(ui_device_info_t *device_info, display_format_t* for
         DISPLAY_CLEAR_SCREEN(0);
     DISPLAY_CLEAR_SCREEN(1);
 
-    char device_name[strlen(profile->device_name) + 1];
-    strcpy(device_name, profile->device_name);
-    char owner[strlen(profile->owner) + 1];
-    strcpy(owner, profile->owner);
-    char character[strlen(profile->character) + 1];
-    strcpy(character, profile->character);
-    char manufacturer[strlen(profile->manufacturer) + 1];
-    strcpy(manufacturer, profile->manufacturer);
+    char device_name[strlen(safe_char(profile->device_name)) + 1];
+    strcpy(device_name, safe_char(profile->device_name));
+    char owner[strlen(safe_char(profile->owner)) + 1];
+    strcpy(owner, safe_char(profile->owner));
+    char character[strlen(safe_char(profile->character)) + 1];
+    strcpy(character, safe_char(profile->character));
+    char manufacturer[strlen(safe_char(profile->manufacturer)) + 1];
+    strcpy(manufacturer, safe_char(profile->manufacturer));
+    char personal_signature[strlen(safe_char(profile->personal_signature)) + 1];
+    strcpy(personal_signature, safe_char(profile->personal_signature));
     char model[] = "WKC Lite (ESP32-S3)";
     char mac_address[18];
     uint8_t mac_raw[6];
@@ -111,6 +119,7 @@ void ui_device_info_on_draw(ui_device_info_t *device_info, display_format_t* for
     char *owner_title = wkc_translations_get_string("device_info_owner");
     char *character_title = wkc_translations_get_string("device_info_character");
     char *manufacturer_title = wkc_translations_get_string("device_info_manufacturer");
+    char *personal_signature_title = wkc_translations_get_string("device_info_personal_signature");
     char *model_title = wkc_translations_get_string("device_info_model");
     char *mac_address_title = wkc_translations_get_string("device_info_mac_address");
     char *protocol_version_title = wkc_translations_get_string("device_info_protocol_version");
@@ -119,6 +128,7 @@ void ui_device_info_on_draw(ui_device_info_t *device_info, display_format_t* for
     char owner_combined[strlen(owner) + strlen(owner_title) + 3];
     char character_combined[strlen(character) + strlen(character_title) + 3];
     char manufacturer_combined[strlen(manufacturer) + strlen(manufacturer_title) + 3];
+    char personal_signature_combined[strlen(personal_signature) + strlen(personal_signature_title) + 3];
     char model_combined[strlen(model) + strlen(model_title) + 3];
     char mac_address_combined[strlen(mac_address) + strlen(mac_address_title) + 3];
     char protocol_version_combined[strlen(protocol_version_title) + strlen(protocol_version) + 3];
@@ -127,6 +137,7 @@ void ui_device_info_on_draw(ui_device_info_t *device_info, display_format_t* for
     sprintf(owner_combined, "%s: %s",owner_title, owner);
     sprintf(character_combined, "%s: %s",character_title, character);
     sprintf(manufacturer_combined, "%s: %s",manufacturer_title, manufacturer);
+    sprintf(personal_signature_combined, "%s: %s",personal_signature_title, personal_signature);
     sprintf(model_combined, "%s: %s",model_title, model);
     sprintf(mac_address_combined, "%s: %s",mac_address_title, mac_address);
     sprintf(protocol_version_combined, "%s: %s",protocol_version_title, protocol_version);
@@ -137,6 +148,7 @@ void ui_device_info_on_draw(ui_device_info_t *device_info, display_format_t* for
     ui_device_info_text_size_append(owner_combined, &total_width, &total_height);
     ui_device_info_text_size_append(character_combined, &total_width, &total_height);
     ui_device_info_text_size_append(manufacturer_combined, &total_width, &total_height);
+    ui_device_info_text_size_append(personal_signature_combined, &total_width, &total_height);
     ui_device_info_text_size_append(model_combined, &total_width, &total_height);
     ui_device_info_text_size_append(mac_address_combined, &total_width, &total_height);
     ui_device_info_text_size_append(protocol_version_combined, &total_width, &total_height);
@@ -148,6 +160,7 @@ void ui_device_info_on_draw(ui_device_info_t *device_info, display_format_t* for
     ui_device_info_text_write_line(owner_combined, draw_x, &draw_y, formats, orientation);
     ui_device_info_text_write_line(character_combined, draw_x, &draw_y, formats, orientation);
     ui_device_info_text_write_line(manufacturer_combined, draw_x, &draw_y, formats, orientation);
+    ui_device_info_text_write_line(personal_signature_combined, draw_x, &draw_y, formats, orientation);
     ui_device_info_text_write_line(model_combined, draw_x, &draw_y, formats, orientation);
     ui_device_info_text_write_line(mac_address_combined, draw_x, &draw_y, formats, orientation);
     ui_device_info_text_write_line(protocol_version_combined, draw_x, &draw_y, formats, orientation);

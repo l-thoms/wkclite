@@ -726,6 +726,38 @@ static char *read_peer_name(uint16_t conn_handle)
 }
 
 
+// A chat message may span at most two lines (one line break, CR, LF or CRLF).
+// With two breaks or more every break becomes a space, so the toast can never
+// cover the whole screen.
+static void chat_message_limit_line_breaks(char *text)
+{
+    int breaks = 0;
+    for (char *p = text; *p != '\0'; p++)
+    {
+        if (*p == '\r')
+        {
+            breaks++;
+            if (p[1] == '\n') p++;
+        }
+        else if (*p == '\n') breaks++;
+    }
+    if (breaks < 2) return;
+
+    char *out = text;
+    for (char *p = text; *p != '\0'; )
+    {
+        if (*p == '\r' || *p == '\n')
+        {
+            char first = *p++;
+            if (first == '\r' && *p == '\n') p++;
+            *out++ = ' ';
+        }
+        else
+            *out++ = *p++;
+    }
+    *out = '\0';
+}
+
 static int gatt_svr_chat_access(uint16_t conn_handle, uint16_t attr_handle,
                                struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
@@ -770,6 +802,7 @@ static int gatt_svr_chat_access(uint16_t conn_handle, uint16_t attr_handle,
                             char *peer_name = read_peer_name(conn_handle);
                             char *selected_name = peer_name ? peer_name :
                                  wkc_translations_get_string("ble_message_unknown_device");
+                            chat_message_limit_line_breaks(chat_data);
                             size_t chat_data_length = strlen(chat_data);
                             // Over-long messages are truncated, not dropped
                             if (chat_data_length > CHAT_DATA_LIMIT)
@@ -868,11 +901,11 @@ static int set_adv_fields()
     // connection, so both have to be stopped before being reconfigured;
     // otherwise the configure call below fails with BLE_HS_EBUSY when
     // advertising is restarted.
+    // Stop both sets unconditionally: a stale host-side active flag would leave
+    // one of them running and make the configure call below fail with
+    // BLE_HS_EBUSY
     for (uint8_t i = 0; i < 2; i++)
-    {
-        if (ble_gap_ext_adv_active(i))
-            ble_gap_ext_adv_stop(i);
-    }
+        ble_gap_ext_adv_stop(i);
 
     // Configure extended advertising
     struct ble_gap_ext_adv_params adv_params = {
@@ -1114,10 +1147,14 @@ static void stop_advertise()
 {
     for (uint8_t i = 0; i < 2; i++)
     {
-        if (!ble_gap_ext_adv_active(i))
-            continue;
+        // Stop both sets unconditionally: ble_gap_ext_adv_active() only reports
+        // the host-side state, which goes stale (e.g. the connectable set is
+        // marked inactive as soon as it accepts a connection) and would leave
+        // the full-data set advertising after "Stop advertise."
         int rc = ble_gap_ext_adv_stop(i);
-        if (rc != 0)
+        if (rc == 0)
+            ESP_LOGI("WKC_BLE", "ext_adv %d stopped.", i);
+        else if (rc != BLE_HS_EALREADY && rc != BLE_HS_EINVAL)
             ESP_LOGE("WKC_BLE", "ext_adv stop %d failed, reason: %d", i, rc);
     }
     ESP_LOGI("WKC_BLE", "Stop advertise.");

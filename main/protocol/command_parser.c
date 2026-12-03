@@ -69,11 +69,6 @@ void wkc_append_conn_timestamp(uint64_t time_data)
         conn_timestamp = time_data;
 }
 
-void wkc_command_reset_timestamp()
-{
-    rx_timestamp = 0;
-}
-
 uint8_t *wkc_command_unpack(uint8_t *command, int length, int *output_length)
 {
     if (!output_length) return NULL;
@@ -185,7 +180,6 @@ int wkc_write_command(uint16_t conn_handle, uint16_t attr_handle,
         case WKC_CMD_READ_SETTINGS_TABLE:
             WKC_NOTIFY_SINGLE(!!protocol_quicksettings_get_table(length == 1 ? NULL :
                 (char*)&command[1], false));
-            WKC_NOTIFY_DEFAULT();
             break;
         case WKC_CMD_READ_SETTINGS_ITEM:
             WKC_NOTIFY_SINGLE(!!protocol_quicksettings_get_table((char*)&command[1], true));

@@ -2,8 +2,6 @@
 
 # ![WKCLite_Logo](./WKCLite.svg)
 
-> [!WARNING]
-> v0.3.0.0 protocol is not frozen yet, some features might be changed at any time.
 
 [简体中文](./README_CN.md)
 
