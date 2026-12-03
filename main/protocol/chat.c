@@ -46,12 +46,15 @@ void protocol_chat_sessions_register(uint16_t conn_handle, uint8_t *aes)
     psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
     psa_set_key_bits(&attr, 256);
     psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_ENCRYPT | PSA_KEY_USAGE_DECRYPT);
+    psa_set_key_algorithm(&attr, PSA_ALG_GCM);
     psa_status_t status = psa_import_key(&attr, (const uint8_t*)aes, 32, &key_id);
     if (status == 0)
         chat_sessions[chat_sessions_length++] = (chat_session_info_t) {
             .conn_handle = conn_handle,
             .key_id = key_id
         };
+    else
+        ESP_LOGE("PROTOCOL_CHAT", "Cannot import chat session key, reason: %d", status);
     xSemaphoreGive(chat_semaphore);
 }
 
@@ -109,7 +112,7 @@ psa_key_id_t protocol_chat_get_key_id_from_conn_handle(uint16_t conn_handle)
 } while (0)
 
 int protocol_chat_verify(uint16_t conn_handle, wkc_chat_status_t status, uint8_t *data,
-    int passkey, int input_length, char *output_data,
+    int passkey, int input_length, char **output_data,
     protocol_chat_data_type_t *output_type)
 {
     uint8_t output[512] = { 0 };
@@ -130,7 +133,7 @@ int protocol_chat_verify(uint16_t conn_handle, wkc_chat_status_t status, uint8_t
     key_buffer = protocol_security_get_public_key(&key_length);
     ret = protocol_security_decrypt_rsa(data, input_length, output, sizeof(output),
                                             &output_length);
-    output_data = NULL;
+    *output_data = NULL;
     if (ret)
     {
         ESP_LOGE("PROTOCOL_CHAT", "RSA not match, reason: %d",
@@ -143,20 +146,25 @@ int protocol_chat_verify(uint16_t conn_handle, wkc_chat_status_t status, uint8_t
     memcpy(&timestamp, &output[output_length - 8], 8);
     CHAT_ERROR_CHECK(timestamp < chat_timestamp, "Timestamp not match");
 
-    memcpy(&current_client_version, &output[output_length - 12], 4);
-    CHAT_ERROR_CHECK(protocol_ble_compare_native_version(current_client_version) > 0 ||
-        protocol_ble_compare_versions(current_client_version, (uint8_t[])
-        { 0, 3, 0, 0 }) < 0, "Unsupported client version");
+    if (output[0] != 3)
+    {
+        memcpy(&current_client_version, &output[output_length - 12], 4);
+        CHAT_ERROR_CHECK(protocol_ble_compare_native_version(current_client_version) > 0 ||
+            protocol_ble_compare_versions(current_client_version, (uint8_t[])
+            { 0, 3, 0, 0 }) < 0, "Unsupported client version");
+    }
+
     psa_hash_compute(PSA_ALG_SHA_256, key_buffer, key_length, hash_temp, 32,
                      &hash_length);
 
     // Open access
     if (output[0] == 0)
     {
+        CHAT_ERROR_CHECK(status == WKC_CHAT_STATUS_LIMITED, "Chat status is limited");
         // 0x00, Message, Client version, Timestamp
         message_length = output_length - 13;
-        output_data = calloc(message_length + 1, 1);
-        memcpy(output_data, &output[1], message_length);
+        *output_data = calloc(message_length + 1, 1);
+        memcpy(*output_data, &output[1], message_length);
         *output_type = PROTOCOL_CHAT_MESSAGE;
     }
     // Apply for chat-only trust key
@@ -187,17 +195,17 @@ int protocol_chat_verify(uint16_t conn_handle, wkc_chat_status_t status, uint8_t
                 ui_shell_refresh(ui_shell_get_current());
         }
     }
-    // Limited access phase 1
+    // Limited access step 1
     // Both chat-only keys and full-control keys are allowed
     // Returns AES(0, SHA(SHA(AES), SHA(Trust Key))) notification for client to verify
     else if (output[0] == 2)
     {
         // 0x02, SHA(SHA(Public Key), SHA(Trust Key)), AES, Client version, Timestamp
-        CHAT_ERROR_CHECK(output_length != 61, "Data length not match for limited access verification");
+        CHAT_ERROR_CHECK(output_length != 77, "Data length not match for limited access verification");
         CHAT_ERROR_CHECK(protocol_chat_is_device_registered(conn_handle) ||
                          protocol_ble_get_current_handle() == conn_handle,
             "Device has been registered");
-        message_length = 45;
+        message_length = 61;
 
         // Verify SHA
         bool successed = false;
@@ -235,42 +243,50 @@ int protocol_chat_verify(uint16_t conn_handle, wkc_chat_status_t status, uint8_t
                          16, &output_hash_temp[32], 32, &hash_length);
 
 
-        output_data = calloc(message_length, 1);
+        *output_data = calloc(message_length, 1);
         psa_hash_compute(PSA_ALG_SHA_256, output_hash_temp, 64,
                          &output_hash_plain[1], 32, &hash_length);
 
         protocol_chat_sessions_register(conn_handle, aes);
         psa_key_id_t key_id = protocol_chat_get_key_id_from_conn_handle(conn_handle);
-        esp_fill_random(output_data, 12);
-        psa_aead_encrypt(key_id, PSA_ALG_GCM, (const uint8_t*)output_data, 12, NULL, 0,
-                         output_hash_plain, 33, (uint8_t*)&output_data[12], 33, &output_length);
-
-        *output_type = PROTOCOL_CHAT_VERIFICATION;
-    }
-    // Limited access phase 2
-    // AES is nested into RSA
-    else if (output[0] == 3)
-    {
-        // 0x03, AES(Message), Client version, Timestamp
-        CHAT_ERROR_CHECK(output_length < 25, "Data too short for limited access chat");
-        message_length = output_length - 25;
-
-        output_data = calloc(message_length + 1, 1);
-        psa_status_t decrypt_status =  psa_asymmetric_decrypt(
-            protocol_chat_get_key_id_from_conn_handle(conn_handle),
-            PSA_ALG_RSA_OAEP(PSA_ALG_SHA_256), &output[1], message_length + 12,
-            NULL, 0, (uint8_t*)output_data, message_length, &output_length);
-        if (decrypt_status)
+        esp_fill_random(*output_data, 12);
+        psa_status_t enc = psa_aead_encrypt(key_id, PSA_ALG_GCM, (const uint8_t*)*output_data, 12, NULL, 0,
+                         output_hash_plain, 33, (uint8_t*)&(*output_data)[12], 49, &output_length);
+        if (enc)
         {
-            free(output_data);
+            ESP_LOGE("PROTOCOL_CHAT", "Session verification not encrypted, reason: %d", enc);
             ret = 1;
             goto chat_end;
         }
+        ESP_LOGI("PROTOCOL_CHAT", "Step 1 okay");
+        *output_type = PROTOCOL_CHAT_VERIFICATION;
+    }
+    // Limited access step 2
+    // AES is nested into RSA
+    else if (output[0] == 3)
+    {
+        // 0x03, AES(Message), Timestamp
+        CHAT_ERROR_CHECK(output_length < 41, "Data too short for limited access chat");
+        message_length = output_length - 41;
+
+        *output_data = calloc(message_length + 1, 1);
+        psa_status_t decrypt_status =  psa_aead_decrypt(
+            protocol_chat_get_key_id_from_conn_handle(conn_handle),
+            PSA_ALG_GCM, &output[1], 12,
+            NULL, 0, &output[13], message_length + 16, (uint8_t*)*output_data,
+            message_length, &output_length);
+        if (decrypt_status)
+        {
+            free(*output_data);
+            ret = 1;
+            goto chat_end;
+        }
+        ESP_LOGI("PROTOCOL_CHAT", "Message decoded: %s", *output_data);
         *output_type = PROTOCOL_CHAT_MESSAGE;
     }
     else
     {
-        ESP_LOGE("PROTOCOL_SECURITY", "Unsupported chat type");
+        ESP_LOGE("PROTOCOL_CHAT", "Unsupported chat type");
         ret = 1;
         goto chat_end;
     }

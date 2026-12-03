@@ -52,26 +52,18 @@ ls /dev/ttyUSB* /dev/ttyACM* 2>/dev/null
 ls /dev/tty.* /dev/cu.* 2>/dev/null
 ```
 
-### 0.1 Sources of truth in the repository (read them, do not memorize)
+### 0.1 Project structure
 
 | Concern | Where |
 | --- | --- |
 | Registered pages, boot-complete log line | `main/main.c` |
-| Home / main menu entries | `main/ui/menu.c` |
-| Settings page: menu trees, entries, special screens | `main/ui/settings.c` (the `ui_settings_build_*_menu` functions) |
-| Camera page menus | `main/ui/camera.c` |
-| Offline (GPIO0) menu | `main/ui/offline_menu.c` |
-| Common menu widget behaviour, key codes, page API | `main/ui/ui_common.c`, `main/ui/ui_common.h`, `main/ui/shell.c`, `main/ui/shell.h` |
-| Formats, resolutions, colour/layer semantics | `main/display/display_common.h`, `main/display/graphics.c` |
-| Buffers, compositing, I2S, vsync compensation | `main/display/display_control.c`, `main/display/display_control.h` |
-| Serial character → key mapping, GPIO0 gesture | `main/io/serialport.c` |
-| Quick settings/actions tables (what the phone sees) | `main/protocol/quicksettings.c` |
+| UI Pages, ommon menu widget behaviour, key codes | `main/ui/` |
+| Display Formats and behaviours, compositing, I2S, vsync compensation | `main/display/` |
+| Serial character and key mapping | `main/io/serialport.c` |
+| BLE protocol and interacting with clients | `main/protocol/` |
 | Visible labels for every key | `resources_raw/translations.json` |
-| Settings fields / persistence | `main/profile/settings.c` |
+| Profiles and settings | `main/profile/` |
 | Flash partitions, resource images | `partitions.csv`, root `CMakeLists.txt` |
-
-> A screenshot or the running device always wins over prose: if the current UI differs from what
-> this document implies, adapt the test — nothing here needs to be edited for that.
 
 ---
 

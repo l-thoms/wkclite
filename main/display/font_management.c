@@ -604,6 +604,8 @@ static void process_alnum_block(uint16_t *utf16_text, text_position_descriptor_t
 
         if (line_x + char_w > max_width)
         {
+            // The line that just ended can be the widest one of the block
+            if (line_x > *max_line_width) *max_line_width = line_x;
             *curr_y += font_height;
             line_x = 0;
         }

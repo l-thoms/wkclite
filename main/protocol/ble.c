@@ -121,6 +121,20 @@ typedef struct {
     ble_connect_time_tolerance_t tolerance;
 } ble_temporary_device_t;
 
+#define PEER_NAME_MAX_ATTEMPTS 6
+
+typedef struct
+{
+    uint16_t conn_handle;
+    char *name;
+    int attempts;
+} peer_name_entry_t;
+
+// Kept separate from temporary_devices: a verified client is removed from that
+// table (no timeout any more) but its name is still needed for chat messages
+static peer_name_entry_t peer_names[CONFIG_BT_NIMBLE_MAX_CONNECTIONS] = { 0 };
+static int peer_names_count = 0;
+
 static ui_shell_t *current_shell;
 static uint16_t current_handle = BLE_HS_CONN_HANDLE_NONE;
 static int passkey;
@@ -128,13 +142,6 @@ SemaphoreHandle_t ble_semaphore = NULL;
 static int temporary_devices_count = 0;
 static ble_temporary_device_t temporary_devices[CONFIG_BT_NIMBLE_MAX_CONNECTIONS] = { 0 };
 
-typedef struct {
-    bool busy;
-    bool cancelled;
-    SemaphoreHandle_t read_semaphore;
-    int read_rc;
-    char *name;
-} peer_name_ctx_t;
 
 static int ext_adv_calc_size(ble_ext_adv_item_t *items, int count)
 {
@@ -605,58 +612,117 @@ static int gatt_svr_command_access(uint16_t conn_handle, uint16_t attr_handle,
     }
 }
 
+static void peer_name_attach(uint16_t conn_handle)
+{
+    xSemaphoreTake(ble_semaphore, portMAX_DELAY);
+    for (int i = 0; i < peer_names_count; i++)
+    {
+        if (peer_names[i].conn_handle == conn_handle)
+        {
+            xSemaphoreGive(ble_semaphore);
+            return;
+        }
+    }
+    if (peer_names_count < CONFIG_BT_NIMBLE_MAX_CONNECTIONS)
+        peer_names[peer_names_count++] = (peer_name_entry_t) {
+            .conn_handle = conn_handle,
+            .name = NULL,
+            .attempts = 0
+        };
+    xSemaphoreGive(ble_semaphore);
+}
+
+static void peer_name_detach(uint16_t conn_handle)
+{
+    xSemaphoreTake(ble_semaphore, portMAX_DELAY);
+    int stride = 0;
+    for (int i = 0; i < peer_names_count; i++)
+    {
+        if (peer_names[i].conn_handle == conn_handle)
+        {
+            if (peer_names[i].name) free(peer_names[i].name);
+            stride += 1;
+        }
+        else if (stride > 0)
+            memcpy(&peer_names[i - stride], &peer_names[i], sizeof(peer_name_entry_t));
+    }
+    peer_names_count -= stride;
+    xSemaphoreGive(ble_semaphore);
+}
+
 static int read_peer_name_cb(uint16_t conn_handle, const struct ble_gatt_error *err,
                              struct ble_gatt_attr *attr, void *arg)
 {
-    peer_name_ctx_t *ctx = (peer_name_ctx_t *)arg;
-    ctx->read_rc = err->status;
-    if (err->status == 0 && attr && attr->om && !ctx->cancelled)
+    if (err->status != 0)
     {
-        uint16_t length = os_mbuf_len(attr->om);
-        ctx->name = calloc(length + 1, 1);
-        os_mbuf_copydata(attr->om, 0, length, ctx->name);
-        xSemaphoreGive(ctx->read_semaphore);
+        ESP_LOGW("WKC_BLE", "Peer name not readable, reason: %d", err->status);
+        return 0;
     }
-    ctx->busy = false;
+    if (!attr || !attr->om) return 0;
+    uint16_t length = os_mbuf_len(attr->om);
+    char *name = calloc(length + 1, 1);
+    if (!name) return 0;
+    os_mbuf_copydata(attr->om, 0, length, name);
+    xSemaphoreTake(ble_semaphore, portMAX_DELAY);
+    for (int i = 0; i < peer_names_count; i++)
+    {
+        if (peer_names[i].conn_handle == conn_handle)
+        {
+            if (peer_names[i].name) free(peer_names[i].name);
+            peer_names[i].name = name;
+            name = NULL;
+            break;
+        }
+    }
+    xSemaphoreGive(ble_semaphore);
+    if (name) free(name);
     return 0;
 }
 
+// Reads the device name of the peer, retrying on the next polling tick until it
+// is known. This must not run from a GATT server callback: that callback already
+// executes in the host task, so a synchronous read can never receive its
+// response there (it used to block for five seconds and always time out).
+static void peer_name_prefetch(uint16_t conn_handle)
+{
+    bool query = false;
+    xSemaphoreTake(ble_semaphore, portMAX_DELAY);
+    for (int i = 0; i < peer_names_count; i++)
+    {
+        if (peer_names[i].conn_handle == conn_handle && peer_names[i].name == NULL &&
+            peer_names[i].attempts < PEER_NAME_MAX_ATTEMPTS)
+        {
+            peer_names[i].attempts++;
+            query = true;
+            break;
+        }
+    }
+    xSemaphoreGive(ble_semaphore);
+    if (!query) return;
+    int rc = ble_gattc_read_by_uuid(conn_handle, 1, 0xFFFF, BLE_UUID16_DECLARE(0x2A00),
+                                    read_peer_name_cb, NULL);
+    if (rc)
+        ESP_LOGW("WKC_BLE", "Failed to read peer name, reason: %d", rc);
+}
+
+// Returns a copy of the already cached name, or NULL when it is still unknown
 static char *read_peer_name(uint16_t conn_handle)
 {
-    static peer_name_ctx_t current_peer_name_ctx = { 0 };
-    int rc = 0;
-    if (current_peer_name_ctx.busy)
+    char *result = NULL;
+    xSemaphoreTake(ble_semaphore, portMAX_DELAY);
+    for (int i = 0; i < peer_names_count; i++)
     {
-        rc = 1;
-        ESP_LOGE("WKC_BLE", "Read peer name is busy");
-        goto peer_name_release;
+        if (peer_names[i].conn_handle == conn_handle && peer_names[i].name)
+        {
+            int length = (int)strlen(peer_names[i].name);
+            result = calloc(length + 1, 1);
+            if (result)
+                memcpy(result, peer_names[i].name, length);
+            break;
+        }
     }
-
-    current_peer_name_ctx.busy = true;
-    if (!current_peer_name_ctx.read_semaphore)
-        current_peer_name_ctx.read_semaphore = xSemaphoreCreateBinary();
-
-    current_peer_name_ctx.cancelled = false;
-    rc = ble_gattc_read_by_uuid(conn_handle, 1, 0xFFFF, BLE_UUID16_DECLARE(0x2A00),
-                                read_peer_name_cb, &current_peer_name_ctx);
-    if (rc)
-    {
-        ESP_LOGE("WKC_BLE", "Failed to read peer name, reason: %d", rc);
-        current_peer_name_ctx.busy = false;
-        goto peer_name_release;
-    }
-    if (xSemaphoreTake(current_peer_name_ctx.read_semaphore, 5000) != pdTRUE)
-    {
-        rc = 1;
-        current_peer_name_ctx.cancelled = true;
-        ESP_LOGE("WKC_BLE", "Read peer name time out");
-        goto peer_name_release;
-    }
-    else
-        rc = current_peer_name_ctx.read_rc;
-
-    peer_name_release:
-    return rc ? NULL : current_peer_name_ctx.name;
+    xSemaphoreGive(ble_semaphore);
+    return result;
 }
 
 
@@ -693,7 +759,7 @@ static int gatt_svr_chat_access(uint16_t conn_handle, uint16_t attr_handle,
             protocol_chat_data_type_t output_type;
             char *chat_data = NULL;
             if (protocol_chat_verify(conn_handle, settings->chat_status, om_data,
-                settings->chat_passkey, om_length, chat_data, &output_type) == 0)
+                settings->chat_passkey, om_length, &chat_data, &output_type) == 0)
             {
                 bool terminate = false;
                 switch (output_type)
@@ -705,31 +771,40 @@ static int gatt_svr_chat_access(uint16_t conn_handle, uint16_t attr_handle,
                             char *selected_name = peer_name ? peer_name :
                                  wkc_translations_get_string("ble_message_unknown_device");
                             size_t chat_data_length = strlen(chat_data);
-                            bool exceed = chat_data_length > CHAT_DATA_LIMIT;
-                            if (exceed)
+                            // Over-long messages are truncated, not dropped
+                            if (chat_data_length > CHAT_DATA_LIMIT)
                             {
                                 char *chat_data_cropped = font_crop_text(chat_data,
                                     CHAT_DATA_LIMIT);
-                                free(chat_data);
-                                chat_data = chat_data_cropped;
-                                chat_data_length = strlen(chat_data);
+                                if (chat_data_cropped != NULL)
+                                {
+                                    free(chat_data);
+                                    chat_data = chat_data_cropped;
+                                    chat_data_length = strlen(chat_data);
+                                }
                             }
-                            int chat_concat_length = chat_data_length +
-                                strlen(selected_name) +
-                                strlen(wkc_translations_get_string("ble_message_from_format") + 4);
-                            char *chat_concat_data = calloc(chat_concat_length, 1);
-                            sprintf(chat_concat_data,
-                                wkc_translations_get_string("ble_message_from_format"),
+                            const char *chat_format =
+                                wkc_translations_get_string("ble_message_from_format");
+                            int chat_concat_length = snprintf(NULL, 0, chat_format,
                                 selected_name, chat_data);
-                            ui_shell_show_toast(ui_shell_get_current(), chat_concat_data,
-                                clamp((int)(chat_data_length / 5.f + 0.5f), 10, 30));
+                            char *chat_concat_data = chat_concat_length > 0 ?
+                                calloc(chat_concat_length + 1, 1) : NULL;
+                            if (chat_concat_data != NULL)
+                            {
+                                snprintf(chat_concat_data, chat_concat_length + 1,
+                                    chat_format, selected_name, chat_data);
+                                ui_shell_show_toast(ui_shell_get_current(),
+                                    chat_concat_data,
+                                    clamp((int)(chat_data_length / 5.f + 0.5f), 10, 30));
+                            }
                             if (peer_name) free(peer_name);
                         }
                         os_mbuf_append(notify_om, (uint8_t[]) { 0 }, 1);
-                        terminate = true;
+                        if (conn_handle != current_handle)
+                            terminate = true;
                         break;
                     case PROTOCOL_CHAT_VERIFICATION:
-                        os_mbuf_append(notify_om, (const uint8_t*)chat_data, 45);
+                        os_mbuf_append(notify_om, (const uint8_t*)chat_data, 61);
                         break;
                     default:
                         os_mbuf_append(notify_om, (uint8_t[]) { 0 }, 1);
@@ -1090,12 +1165,25 @@ static int ble_gap_event_handler(struct ble_gap_event *event, void *arg)
     {
         case BLE_GAP_EVENT_CONNECT:
             temporary_device_append(event->connect.conn_handle);
+            peer_name_attach(event->connect.conn_handle);
             ESP_LOGI("WKC_BLE", "Device connected, conn_handle: %d, status: %d",
                      event->connect.conn_handle, event->connect.status);
-            advertise();
+            // Only the connectable set is stopped by a connection; the full-data
+            // set keeps running. Restarting just the connectable one keeps the
+            // device discoverable without the stop/reconfigure gap of advertise()
+            if (!ble_gap_ext_adv_active(0))
+            {
+                int rc = ble_gap_ext_adv_start(0, 0, 0);
+                if (rc)
+                    ESP_LOGE("WKC_BLE", "Restart connectable advertising failed, reason: %d",
+                             rc);
+                else
+                    ESP_LOGI("WKC_BLE", "Restart connectable advertising.");
+            }
             break;
         case BLE_GAP_EVENT_DISCONNECT:
             temporary_device_remove(event->disconnect.conn.conn_handle);
+            peer_name_detach(event->disconnect.conn.conn_handle);
             protocol_chat_sessions_unregister(event->disconnect.conn.conn_handle);
             ESP_LOGI("WKC_BLE", "Device disconnected, conn_handle: %d", event->connect.conn_handle);
             if (event->disconnect.conn.conn_handle == current_handle)
@@ -1328,6 +1416,8 @@ static void ble_polling_task(void *params)
     while (true)
     {
         int64_t current_time = esp_timer_get_time();
+        for (int i = 0; i < peer_names_count; i++)
+            peer_name_prefetch(peer_names[i].conn_handle);
         for (int i = 0; i < temporary_devices_count; i++)
         {
             ble_temporary_device_t *device = &temporary_devices[i];
