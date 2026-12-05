@@ -10,17 +10,14 @@
 #include "font_management.h"
 #include "io/filesystem.h"
 
-#define DISPLAY_RANGE_CHECK(end)                                                \
-if(orientation == DISPLAY_ORIENTATION_HORIZONTAL)                                   \
-{                                                                               \
-    if(x < 0 || x >= DISPLAY_WIDTH_PAL || y < 0 || y >= DISPLAY_HEIGHT_PAL)     \
-        end;                                                                    \
-}                                                                               \
-else                                                                            \
-{                                                                               \
-    if(x < 0 || x >= DISPLAY_HEIGHT_PAL || y < 0 || y >= DISPLAY_WIDTH_PAL)     \
-        end;                                                                    \
-}
+// Use for prevent double-read when drawing images with shadows to improve efficiency.
+// Clear automatically when commiting buffers into IRAM.
+static uint8_t *image_cache = NULL;
+static size_t image_cache_size = 0;
+static char image_cache_name[60] = { 0 };
+
+typedef void (*display_plot_function_t)(int screen_index, int x, int y, display_color_t color);
+typedef void (*display_stripe_function_t)(int screen_index, int x, int y, display_color_t color);
 
 void display_rect_translate(display_rect_t *rect, int x, int y)
 {
@@ -107,51 +104,280 @@ static bool ntsc_vert(int screen_index, display_orientation_t orientation)
     else return false;
 }
 
-// NTSC format will be cropped
+// ---------------------------------------------------------------------------
+// Layer buffers and the low level pixel/stripe writers.
+//
+// Every layer stores 8 pixels in one uint16, two bits per pixel, from the most
+// significant pair (pixel 0) to the least significant one (pixel 7). All row
+// lengths are a multiple of 8, so a group never crosses a row end.
+// The colour values must never change: the FPGA treats 0b01 as transparent and
+// any other value as opaque, a different encoding would show up as a shifted
+// picture.
+// ---------------------------------------------------------------------------
+
+// The XGA vertical tiled picture keeps the two halves in one buffer, 256 lines
+// each, with the visible 340 pixels of every line padded to 344 pixels.
+#define DISPLAY_WIDTH_XGA_VERTICAL_TILED_STRIDE 344
+
+static inline uint16_t *display_layer_buffer(int screen_index)
+{
+    if (screen_index == 0) return (uint16_t*)display_control_get_primary_main_buffer();
+    if (screen_index == 1) return (uint16_t*)display_control_get_secondary_main_buffer();
+    if (screen_index == 2) return (uint16_t*)display_control_get_primary_overlay_buffer();
+    if (screen_index == 3) return (uint16_t*)display_control_get_secondary_overlay_buffer();
+    return NULL;
+}
+
+static inline void display_write_pixel(uint16_t *buffer, int pixel_index,
+                                       display_color_t color)
+{
+    int shift = (7 - pixel_index % 8) * 2;
+    uint16_t value = (uint16_t)((color & 3) << shift);
+    buffer[pixel_index / 8] = (uint16_t)((buffer[pixel_index / 8] & ~(3 << shift)) |
+                                         value);
+}
+
+// Fill the whole 8-pixel group containing the pixel.
+static inline void display_write_stripe(uint16_t *buffer, int pixel_index,
+                                        display_color_t color)
+{
+    buffer[pixel_index / 8] = (uint16_t)((color & 3) * 0x5555);
+}
+
+// Seperate set pixel calls to reduce branching.
+// Which type of plotting function to use for victory is determined by the
+// higher-level draw function.
+static void display_set_pixel_pal(int screen_index, int x, int y, display_color_t color)
+{
+    if (x < 0 || x >= DISPLAY_WIDTH_PAL || y < 0 || y >= DISPLAY_HEIGHT_PAL) return;
+    uint16_t *buffer = display_layer_buffer(screen_index);
+    if (buffer == NULL) return;
+    display_write_pixel(buffer, y * DISPLAY_WIDTH_PAL + x, color);
+}
+
+static void display_set_pixel_pal_vert(int screen_index, int x, int y, display_color_t color)
+{
+    if (x < 0 || x >= DISPLAY_HEIGHT_PAL || y < 0 || y >= DISPLAY_WIDTH_PAL) return;
+    uint16_t *buffer = display_layer_buffer(screen_index);
+    if (buffer == NULL) return;
+    display_write_pixel(buffer, x * DISPLAY_WIDTH_PAL + (DISPLAY_WIDTH_PAL - 1 - y), color);
+}
+
+static void display_set_pixel_ntsc(int screen_index, int x, int y, display_color_t color)
+{
+    if (x < 0 || x >= DISPLAY_WIDTH_NTSC || y < 0 || y >= DISPLAY_HEIGHT_NTSC) return;
+    uint16_t *buffer = display_layer_buffer(screen_index);
+    if (buffer == NULL) return;
+    display_write_pixel(buffer, y * DISPLAY_WIDTH_PAL + x, color);
+}
+
+static void display_set_pixel_ntsc_vert(int screen_index, int x, int y, display_color_t color)
+{
+    if (x < 0 || x >= DISPLAY_HEIGHT_NTSC || y < 0 || y >= DISPLAY_WIDTH_NTSC) return;
+    uint16_t *buffer = display_layer_buffer(screen_index);
+    if (buffer == NULL) return;
+    display_write_pixel(buffer, x * DISPLAY_WIDTH_PAL + (DISPLAY_WIDTH_NTSC - 1 - y), color);
+}
+
+static void display_set_pixel_xga(int screen_index, int x, int y, display_color_t color)
+{
+    if (x < 0 || x >= DISPLAY_WIDTH_XGA || y < 0 || y >= DISPLAY_HEIGHT_XGA) return;
+    uint16_t *buffer = display_layer_buffer(screen_index);
+    if (buffer == NULL) return;
+    display_write_pixel(buffer, y * DISPLAY_WIDTH_XGA + x, color);
+}
+
+static void display_set_pixel_xga_vert(int screen_index, int x, int y, display_color_t color)
+{
+    if (x < 0 || x >= DISPLAY_HEIGHT_XGA || y < 0 || y >= DISPLAY_WIDTH_XGA) return;
+    uint16_t *buffer = display_layer_buffer(screen_index);
+    if (buffer == NULL) return;
+    display_write_pixel(buffer, x * DISPLAY_WIDTH_XGA + (DISPLAY_WIDTH_XGA - 1 - y), color);
+}
+
+static void display_set_pixel_xga_vert_tiled(int screen_index, int x, int y,
+                                             display_color_t color)
+{
+    if (x < 0 || x >= DISPLAY_WIDTH_XGA_VERTICAL_TILED ||
+        y < 0 || y >= DISPLAY_HEIGHT_XGA_VERTICAL_TILED) return;
+    uint16_t *buffer = display_layer_buffer(screen_index);
+    if (buffer == NULL) return;
+    int row = (screen_index % 2) * DISPLAY_HEIGHT_XGA_VERTICAL_TILED + y;
+    display_write_pixel(buffer, row * DISPLAY_WIDTH_XGA_VERTICAL_TILED_STRIDE + x, color);
+}
+
+// Fill stripe for 8-pixel (an uint16) group. pixel in the stripe means filling the
+// whole stripe. It's useful for filling operations.
+
+static void display_set_stripe_pal(int screen_index, int x, int y, display_color_t color)
+{
+    if (x < 0 || x >= DISPLAY_WIDTH_PAL || y < 0 || y >= DISPLAY_HEIGHT_PAL) return;
+    uint16_t *buffer = display_layer_buffer(screen_index);
+    if (buffer == NULL) return;
+    display_write_stripe(buffer, y * DISPLAY_WIDTH_PAL + x, color);
+}
+
+static void display_set_stripe_pal_vert(int screen_index, int x, int y, display_color_t color)
+{
+    if (x < 0 || x >= DISPLAY_HEIGHT_PAL || y < 0 || y >= DISPLAY_WIDTH_PAL) return;
+    uint16_t *buffer = display_layer_buffer(screen_index);
+    if (buffer == NULL) return;
+    display_write_stripe(buffer, x * DISPLAY_WIDTH_PAL + (DISPLAY_WIDTH_PAL - 1 - y), color);
+}
+
+static void display_set_stripe_ntsc(int screen_index, int x, int y, display_color_t color)
+{
+    if (x < 0 || x >= DISPLAY_WIDTH_NTSC || y < 0 || y >= DISPLAY_HEIGHT_NTSC) return;
+    uint16_t *buffer = display_layer_buffer(screen_index);
+    if (buffer == NULL) return;
+    display_write_stripe(buffer, y * DISPLAY_WIDTH_PAL + x, color);
+}
+
+static void display_set_stripe_ntsc_vert(int screen_index, int x, int y, display_color_t color)
+{
+    if (x < 0 || x >= DISPLAY_HEIGHT_NTSC || y < 0 || y >= DISPLAY_WIDTH_NTSC) return;
+    uint16_t *buffer = display_layer_buffer(screen_index);
+    if (buffer == NULL) return;
+    display_write_stripe(buffer, x * DISPLAY_WIDTH_PAL + (DISPLAY_WIDTH_NTSC - 1 - y), color);
+}
+
+static void display_set_stripe_xga(int screen_index, int x, int y, display_color_t color)
+{
+    if (x < 0 || x >= DISPLAY_WIDTH_XGA || y < 0 || y >= DISPLAY_HEIGHT_XGA) return;
+    uint16_t *buffer = display_layer_buffer(screen_index);
+    if (buffer == NULL) return;
+    display_write_stripe(buffer, y * DISPLAY_WIDTH_XGA + x, color);
+}
+
+static void display_set_stripe_xga_vert(int screen_index, int x, int y, display_color_t color)
+{
+    if (x < 0 || x >= DISPLAY_HEIGHT_XGA || y < 0 || y >= DISPLAY_WIDTH_XGA) return;
+    uint16_t *buffer = display_layer_buffer(screen_index);
+    if (buffer == NULL) return;
+    display_write_stripe(buffer, x * DISPLAY_WIDTH_XGA + (DISPLAY_WIDTH_XGA - 1 - y), color);
+}
+
+static void display_set_stripe_xga_vert_tiled(int screen_index, int x, int y,
+                                              display_color_t color)
+{
+    if (x < 0 || x >= DISPLAY_WIDTH_XGA_VERTICAL_TILED ||
+        y < 0 || y >= DISPLAY_HEIGHT_XGA_VERTICAL_TILED) return;
+    uint16_t *buffer = display_layer_buffer(screen_index);
+    if (buffer == NULL) return;
+    int row = (screen_index % 2) * DISPLAY_HEIGHT_XGA_VERTICAL_TILED + y;
+    display_write_stripe(buffer, row * DISPLAY_WIDTH_XGA_VERTICAL_TILED_STRIDE + x, color);
+}
+
+// Selects the primitives for the current format and orientation. XGA keeps both
+// screens in the primary buffer: non-tiled draws ignore the secondary screen,
+// vertical tiled maps the two screens onto the top and bottom half.
+static display_plot_function_t display_get_plot_function(int screen_index,
+                                                         display_orientation_t orientation)
+{
+    display_format_t formats[2];
+    display_control_get_formats(formats);
+    if (formats[screen_index % 2] == DISPLAY_FORMAT_XGA)
+    {
+        if (orientation == DISPLAY_ORIENTATION_VERTICAL_TILED)
+            return display_set_pixel_xga_vert_tiled;
+        if (screen_index % 2 != 0) return NULL;
+        if (orientation == DISPLAY_ORIENTATION_VERTICAL) return display_set_pixel_xga_vert;
+        return display_set_pixel_xga;
+    }
+    if (orientation == DISPLAY_ORIENTATION_HORIZONTAL)
+        return formats[screen_index % 2] == DISPLAY_FORMAT_NTSC ?
+               display_set_pixel_ntsc : display_set_pixel_pal;
+    return formats[screen_index % 2] == DISPLAY_FORMAT_NTSC ?
+           display_set_pixel_ntsc_vert : display_set_pixel_pal_vert;
+}
+
+static display_stripe_function_t display_get_stripe_function(int screen_index,
+                                                             display_orientation_t orientation)
+{
+    display_format_t formats[2];
+    display_control_get_formats(formats);
+    if (formats[screen_index % 2] == DISPLAY_FORMAT_XGA)
+    {
+        if (orientation == DISPLAY_ORIENTATION_VERTICAL_TILED)
+            return display_set_stripe_xga_vert_tiled;
+        if (screen_index % 2 != 0) return NULL;
+        if (orientation == DISPLAY_ORIENTATION_VERTICAL) return display_set_stripe_xga_vert;
+        return display_set_stripe_xga;
+    }
+    if (orientation == DISPLAY_ORIENTATION_HORIZONTAL)
+        return formats[screen_index % 2] == DISPLAY_FORMAT_NTSC ?
+               display_set_stripe_ntsc : display_set_stripe_pal;
+    return formats[screen_index % 2] == DISPLAY_FORMAT_NTSC ?
+           display_set_stripe_ntsc_vert : display_set_stripe_pal_vert;
+}
+
+// External interfaces remain unchanged
 void display_set_pixel(int screen_index, display_orientation_t orientation, int x, int y,
                        display_color_t color)
 {
-    DISPLAY_RANGE_CHECK(return);
-    switch (color)
+    display_plot_function_t plot = display_get_plot_function(screen_index, orientation);
+    if (plot) plot(screen_index, x, y, color);
+}
+
+// Merges one row segment of the main and overlay layers into the output frame.
+// Groups that are completely opaque in the overlay are copied as a whole, groups
+// that are completely transparent are taken from the main layer, only mixed
+// groups are merged pixel by pixel.
+static void display_update_span(uint16_t *buffer_main, uint16_t *buffer_overlay,
+                                uint16_t *buffer, int begin, int end)
+{
+    int pixel_index = begin;
+    while (pixel_index < end)
     {
-    case DISPLAY_COLOR_BLACK:
-    case DISPLAY_COLOR_WHITE:
-    case DISPLAY_COLOR_TRANSPARENT:
-        if (orientation == DISPLAY_ORIENTATION_HORIZONTAL &&
-           (x < 0 || x >= DISPLAY_WIDTH_PAL || y < 0 || y >= DISPLAY_HEIGHT_PAL) ||
-           (orientation != DISPLAY_ORIENTATION_HORIZONTAL) &&
-           (y < 0 || y >= DISPLAY_WIDTH_PAL || x < 0 || x >= DISPLAY_HEIGHT_PAL)) return;
-
-        int pixel_index;
-        if(orientation == DISPLAY_ORIENTATION_HORIZONTAL)
-            pixel_index = y * DISPLAY_WIDTH_PAL + x;
-        else pixel_index = x * DISPLAY_WIDTH_PAL + (ntsc_vert(screen_index, orientation) ?
-                           DISPLAY_WIDTH_NTSC : DISPLAY_WIDTH_PAL) - 1 - y;
-        if (pixel_index < 0 || pixel_index >= DISPLAY_WIDTH_PAL * DISPLAY_HEIGHT_PAL) return;
-
-        uint16_t *buffer_uint16 = screen_index == 0 ?
-                                  (uint16_t*)display_control_get_primary_main_buffer() :
-                                  screen_index == 1 ?
-                                  (uint16_t*)display_control_get_secondary_main_buffer() :
-                                  screen_index == 2 ?
-                                  (uint16_t*)display_control_get_primary_overlay_buffer() :
-                                  screen_index == 3 ?
-                                  (uint16_t*)display_control_get_secondary_overlay_buffer() :
-                                  NULL;
-        if (!buffer_uint16)
-            return;
-        buffer_uint16[pixel_index / 8] &= ~(3 << ((7 - pixel_index % 8) * 2));
-        buffer_uint16[pixel_index / 8] |= color << (7 - pixel_index % 8) * 2;
-        break;
-
-    default:
-        return;
+        int group = pixel_index / 8;
+        if ((pixel_index % 8) == 0 && pixel_index + 8 <= end)
+        {
+            uint16_t overlay = buffer_overlay[group];
+            if ((overlay & 0xAAAA) == 0xAAAA)
+                buffer[group] = overlay;            // every pixel is opaque
+            else if (overlay == 0x5555)
+                buffer[group] = buffer_main[group]; // every pixel is transparent
+            else
+                for (int i = 0; i < 8; i++)
+                {
+                    int shift = (7 - i) * 2;
+                    uint16_t extract = buffer[group] & ~(3 << shift);
+                    if ((overlay >> shift) & 2)
+                        extract |= overlay & (3 << shift);
+                    else
+                        extract |= buffer_main[group] & (3 << shift);
+                    buffer[group] = extract;
+                }
+            pixel_index += 8;
+        }
+        else
+        {
+            int shift = (7 - pixel_index % 8) * 2;
+            uint16_t extract = buffer[group] & ~(3 << shift);
+            if ((buffer_overlay[group] >> shift) & 2)
+                extract |= buffer_overlay[group] & (3 << shift);
+            else
+                extract |= buffer_main[group] & (3 << shift);
+            buffer[group] = extract;
+            pixel_index++;
+        }
     }
 }
 
+// XGA compositing is not handled here yet: the XGA frame buffers and their
+// mapping belong to display_control.c, which is left untouched until the XGA
+// screen controller exists (see display_common.h).
 void display_update(int screen_index, display_orientation_t orientation, display_rect_t *range)
 {
     display_control_record_operate_time();
+    // The image cache only has to survive a shadow plus its picture
+    if (image_cache)
+    {
+        free(image_cache);
+        image_cache = NULL;
+        image_cache_size = 0;
+        image_cache_name[0] = '\0';
+    }
     uint16_t *buffer_main, *buffer_overlay, *buffer;
     if (screen_index == 0)
     {
@@ -165,27 +391,39 @@ void display_update(int screen_index, display_orientation_t orientation, display
         buffer_overlay = (uint16_t*)display_control_get_secondary_overlay_buffer();
         buffer = (uint16_t*)display_control_get_secondary_frame_buffer();
     }
-    int internal_mask, data_index;
-    uint16_t extract;
-    for (int y = range->y; y < range->y + range->height; y++)
+    if (!buffer_main || !buffer_overlay || !buffer) return;
+    int width, height;
+    if (orientation == DISPLAY_ORIENTATION_HORIZONTAL)
     {
-        for (int x = range->x; x < range->x + range->width; x++)
-        {
-            DISPLAY_RANGE_CHECK(continue);
-            int pixel_index;
-            if(orientation == DISPLAY_ORIENTATION_HORIZONTAL)
-                pixel_index = y * DISPLAY_WIDTH_PAL + x;
-            else pixel_index = x * DISPLAY_WIDTH_PAL + (ntsc_vert(screen_index, orientation) ?
-                               DISPLAY_WIDTH_NTSC : DISPLAY_WIDTH_PAL) - 1 - y;
-            internal_mask = 3 << (7 - pixel_index % 8) * 2;
-            data_index = pixel_index / 8;
-            extract = buffer[data_index] & ~internal_mask;
-            if ((buffer_overlay[data_index] >> (7 - pixel_index % 8) * 2) & 2)
-                extract |= buffer_overlay[data_index] & internal_mask;
-            else
-                extract |= buffer_main[data_index] & internal_mask;
-            buffer[data_index] = extract;
-        }
+        width = DISPLAY_WIDTH_PAL;
+        height = DISPLAY_HEIGHT_PAL;
+    }
+    else
+    {
+        width = DISPLAY_HEIGHT_PAL;
+        height = ntsc_vert(screen_index, orientation) ?
+                 DISPLAY_WIDTH_NTSC : DISPLAY_WIDTH_PAL;
+    }
+    int x0 = range->x < 0 ? 0 : range->x;
+    int x1 = range->x + range->width;
+    if (x1 > width) x1 = width;
+    int y0 = range->y < 0 ? 0 : range->y;
+    int y1 = range->y + range->height;
+    if (y1 > height) y1 = height;
+    if (orientation == DISPLAY_ORIENTATION_HORIZONTAL)
+    {
+        for (int y = y0; y < y1; y++)
+            display_update_span(buffer_main, buffer_overlay, buffer,
+                                y * DISPLAY_WIDTH_PAL + x0,
+                                y * DISPLAY_WIDTH_PAL + x1);
+    }
+    else
+    {
+        // Rows are stored right to left, one row per logical x
+        for (int x = x0; x < x1; x++)
+            display_update_span(buffer_main, buffer_overlay, buffer,
+                                x * DISPLAY_WIDTH_PAL + height - y1,
+                                x * DISPLAY_WIDTH_PAL + height - y0);
     }
 }
 
@@ -193,9 +431,44 @@ void display_fill_rect(int screen_index, display_orientation_t orientation, disp
                        display_color_t color)
 {
     display_control_record_operate_time();
-    for(int y = rect->y; y < rect->y + rect->height; y++)
-        for(int x = rect->x; x < rect->x + rect->width; x++)
-            display_set_pixel(screen_index, orientation, x, y, color);
+    display_plot_function_t plot = display_get_plot_function(screen_index, orientation);
+    display_stripe_function_t stripe = display_get_stripe_function(screen_index, orientation);
+    if (plot == NULL) return;
+    int x0 = rect->x, x1 = rect->x + rect->width;
+    int y0 = rect->y, y1 = rect->y + rect->height;
+    if (orientation == DISPLAY_ORIENTATION_HORIZONTAL)
+    {
+        // Groups run along x: fill the aligned middle with stripes, the
+        // unaligned ends pixel by pixel
+        for (int y = y0; y < y1; y++)
+        {
+            int x = x0;
+            for (; x < x1 && (x % 8) != 0; x++) plot(screen_index, x, y, color);
+            for (; stripe != NULL && x + 8 <= x1; x += 8) stripe(screen_index, x, y, color);
+            for (; x < x1; x++) plot(screen_index, x, y, color);
+        }
+    }
+    else
+    {
+        // Groups run along y, from the bottom of a group upwards
+        for (int x = x0; x < x1; x++)
+        {
+            int y = y0;
+            while (y < y1)
+            {
+                if (stripe != NULL && (y % 8) == 7 && y - 7 >= y0 && y < y1)
+                {
+                    stripe(screen_index, x, y, color);
+                    y++;
+                }
+                else
+                {
+                    plot(screen_index, x, y, color);
+                    y++;
+                }
+            }
+        }
+    }
 }
 
 void display_fill_ellipse(int screen_index, display_orientation_t orientation,
@@ -207,6 +480,8 @@ void display_fill_ellipse(int screen_index, display_orientation_t orientation,
         display_fill_rect(screen_index, orientation, rect, color);
         return;
     }
+    display_plot_function_t plot = display_get_plot_function(screen_index, orientation);
+    if (plot == NULL) return;
     float ox = rect->x + rect->width / 2.0f - 0.5f,
           oy = rect->y + rect->height / 2.0f - 0.5f;
     for(int y = rect->y; y < rect->y + rect->height; y++)
@@ -215,7 +490,7 @@ void display_fill_ellipse(int screen_index, display_orientation_t orientation,
             float func = powf(x - ox, 2) / powf(rect->width / 2.0f, 2) +
                          powf(y - oy, 2) / powf(rect->height / 2.0f, 2);
             if(func <= 1)
-                display_set_pixel(screen_index, orientation, x, y, color);
+                plot(screen_index, x, y, color);
         }
 }
 
@@ -263,6 +538,8 @@ void display_draw_line(int screen_index, display_orientation_t orientation, disp
             .width = bound.width, .height = stroke }, color);
     else
     {
+        display_plot_function_t plot = display_get_plot_function(screen_index, orientation);
+        if (plot == NULL) return;
         float deg = atan2f(line->y2 - line->y1, line->x2 - line->x1);
         float k = tanf(deg);
         float b = line->y1 - k * line->x1;
@@ -280,7 +557,7 @@ void display_draw_line(int screen_index, display_orientation_t orientation, disp
                    sqrtf(powf(x - line->x1, 2) + powf(y - line->y1, 2)) * inc_ang > length)
                    continue;
 
-                if(d <= stroke / 2.0f) display_set_pixel(screen_index, orientation, x, y, color);
+                if(d <= stroke / 2.0f) plot(screen_index, x, y, color);
             }
     }
 }
@@ -305,6 +582,8 @@ void display_draw_ellipse(int screen_index, display_orientation_t orientation,
                           display_rect_t *rect, display_color_t color, int stroke)
 {
     display_control_record_operate_time();
+    display_plot_function_t plot = display_get_plot_function(screen_index, orientation);
+    if (plot == NULL) return;
     float a = rect->width / 2.0f;
     float b = rect->height / 2.0f;
     float ox = rect->x + a - 0.5f;
@@ -334,7 +613,7 @@ void display_draw_ellipse(int screen_index, display_orientation_t orientation,
             float normal_dist = fabsf(F) / grad_len;
             if (normal_dist <= half_stroke)
             {
-                display_set_pixel(screen_index, orientation, x, y, color);
+                plot(screen_index, x, y, color);
             }
         }
     }
@@ -345,6 +624,8 @@ void display_draw_rounded_rect(int screen_index, display_orientation_t orientati
                                int stroke)
 {
     display_control_record_operate_time();
+    display_plot_function_t plot = display_get_plot_function(screen_index, orientation);
+    if (plot == NULL) return;
     // Draw corners
     for(int i = 0; i < 4; i++)
     {
@@ -385,7 +666,7 @@ void display_draw_rounded_rect(int screen_index, display_orientation_t orientati
             for(int x = bound.x; x < bound.x + bound.width; x++)
             {
                 float r = sqrtf(powf(x - ox, 2) + powf(y - oy, 2));
-                if(fabsf(r - corner_radius) <= stroke / 2.0f) display_set_pixel(screen_index, orientation, x, y, color);
+                if(fabsf(r - corner_radius) <= stroke / 2.0f) plot(screen_index, x, y, color);
             }
     }
     // Draw remains
@@ -411,6 +692,8 @@ void display_draw_single_char(int screen_index, display_orientation_t orientatio
                               display_color_t color, display_format_t format, int code_point)
 {
     display_control_record_operate_time();
+    display_plot_function_t plot = display_get_plot_function(screen_index, orientation);
+    if (plot == NULL) return;
     int y_offset = format == DISPLAY_FORMAT_NTSC ? -2 : 0;
     int width, start_position, page_width;
     size_t page_size;
@@ -426,7 +709,7 @@ void display_draw_single_char(int screen_index, display_orientation_t orientatio
         {
             int bindex = by * page_width + bx;
             if(get_bit_from_buffer(page, bindex))
-                display_set_pixel(screen_index, orientation, x + bx - start_position, y + by + y_offset, color);
+                plot(screen_index, x + bx - start_position, y + by + y_offset, color);
         }
     if(!preloaded)
         free(page);
@@ -445,20 +728,37 @@ void display_draw_image(int screen_index, display_orientation_t orientation, int
                         char *path, int source_width, display_color_t color)
 {
     display_control_record_operate_time();
-    size_t image_size;
-    if (wkc_get_file_size(path, &image_size)) return;
-    uint8_t *image = (uint8_t*)heap_caps_malloc(image_size, MALLOC_CAP_SPIRAM);
-    if (image == NULL) return;
-    wkc_open(path, (char*)image, image_size);
-    int source_height = image_size * 8 / source_width;
+    // The same image is usually drawn twice (shadow plus picture), keep it
+    // loaded until another image or a commit replaces it
+    if (image_cache == NULL || strncmp(image_cache_name, path, sizeof(image_cache_name) - 1) != 0)
+    {
+        if (image_cache)
+        {
+            free(image_cache);
+            image_cache = NULL;
+            image_cache_size = 0;
+        }
+        image_cache_name[0] = '\0';
+        if (wkc_get_file_size(path, &image_cache_size)) return;
+        image_cache = (uint8_t*)heap_caps_malloc(image_cache_size, MALLOC_CAP_SPIRAM);
+        if (image_cache == NULL)
+        {
+            image_cache_size = 0;
+            return;
+        }
+        wkc_open(path, (char*)image_cache, image_cache_size);
+        snprintf(image_cache_name, sizeof(image_cache_name), "%s", path);
+    }
+    display_plot_function_t plot = display_get_plot_function(screen_index, orientation);
+    if (plot == NULL || image_cache == NULL) return;
+    int source_height = image_cache_size * 8 / source_width;
     for(int iy = 0; iy < source_height; iy++)
         for(int ix = 0; ix < source_width; ix++)
         {
             int index = iy * source_width + ix;
-            if(image[index / 8] & (1 << (index % 8)))
-            display_set_pixel(screen_index, orientation, ix + x, iy + y, color);
+            if(image_cache[index / 8] & (1 << (index % 8)))
+                plot(screen_index, ix + x, iy + y, color);
         }
-    free(image);
 }
 
 void display_get_icon(const char *name, display_format_t format,
