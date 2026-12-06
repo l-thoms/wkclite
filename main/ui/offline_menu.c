@@ -42,7 +42,7 @@ typedef enum
     OFFLINE_ITEM_EYE,
     OFFLINE_ITEM_LOCK,
     OFFLINE_ITEM_BRIGHTNESS,
-    OFFLINE_ITEM_CHAT_CODE,
+    OFFLINE_ITEM_CHAT_PASSKEY,
     OFFLINE_ITEM_DISCONNECT,
     OFFLINE_ITEM_DEVICE_INFO,
     OFFLINE_ITEM_COUNT
@@ -71,7 +71,7 @@ static bool offline_item_supported(offline_item_t item)
 {
     switch (item)
     {
-        case OFFLINE_ITEM_CHAT_CODE:
+        case OFFLINE_ITEM_CHAT_PASSKEY:
             return wkc_settings_get_current()->chat_status == WKC_CHAT_STATUS_LIMITED;
         case OFFLINE_ITEM_DISCONNECT:
             return protocol_ble_is_device_connected();
@@ -153,7 +153,7 @@ static void offline_menu_item_label(ui_offline_menu_t *menu, offline_item_t item
                    "menu_tweaking" : "menu_brightness"));
             strcpy(image, "brightness");
             break;
-        case OFFLINE_ITEM_CHAT_CODE:
+        case OFFLINE_ITEM_CHAT_PASSKEY:
             sprintf(text, "%s: %06d",
                     wkc_translations_get_string("settings_chat_passkey"),
                     wkc_settings_get_current()->chat_passkey);
@@ -451,10 +451,11 @@ static void offline_menu_activate(ui_offline_menu_t *menu, offline_item_t item)
             menu->brightness_last_time = 0;
             menu->draw_request = true;
             break;
-        case OFFLINE_ITEM_CHAT_CODE:
+        case OFFLINE_ITEM_CHAT_PASSKEY:
             // Regenerate the 6 digit passkey used for chat verification
             wkc_settings_get_current()->chat_passkey = esp_random() % (int)1e06;
             menu->draw_request = true;
+            protocol_ble_notify_update_command(WKC_CATEGORY_SETTINGS, "chat_passkey");
             break;
         case OFFLINE_ITEM_DISCONNECT:
             protocol_ble_disconnect_current();

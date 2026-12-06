@@ -191,8 +191,9 @@ int protocol_chat_verify(uint16_t conn_handle, wkc_chat_status_t status, uint8_t
         {
             ui_shell_show_toast(ui_shell_get_current(),
                 wkc_translations_get_string("ble_chat_verification_success"), 5);
-            if (ui_shell_get_popup(ui_shell_get_current())->type == UI_PAGE_TYPE_OFFLINE_MENU)
-                ui_shell_refresh(ui_shell_get_current());
+            ui_page_t *popup = ui_shell_get_popup(shell);
+            if (popup != NULL && popup->type == UI_PAGE_TYPE_OFFLINE_MENU)
+                ui_shell_refresh(shell);
         }
     }
     // Limited access step 1

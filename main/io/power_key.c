@@ -19,6 +19,10 @@
 #define POWER_KEY_LONG_PRESS_US 1000000
 // Upper bound for waiting until the key that requested standby is released
 #define POWER_KEY_RELEASE_TIMEOUT_US 5000000
+// Any low pulse shorter than this is electrical noise, not a press by the user:
+// the serial adapter's DTR line is wired to GPIO0 by the auto-reset circuit and
+// glitches while the console port is opened.
+#define POWER_KEY_MIN_PRESS_US 20000
 
 static ui_shell_t *current_shell = NULL;
 static TaskHandle_t power_key_task_handle = NULL;
@@ -117,6 +121,11 @@ static void power_key_task(void *args)
             }
             vTaskDelay(pdMS_TO_TICKS(10));
         }
+        // Ignore electrical glitches, e.g. the serial adapter's DTR line pulling
+        // GPIO0 low for a few milliseconds while the console port is opened.
+        if (!long_press &&
+            esp_timer_get_time() - press_time < POWER_KEY_MIN_PRESS_US)
+            continue;
         power_key_event(long_press);
     }
 }
