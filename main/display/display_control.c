@@ -73,12 +73,19 @@ static i2s_chan_config_t secondary_chan_config = {
 // Buffer allocated into internal to interact with I2S directly
 uint8_t *primary_frame_buffer = NULL;
 uint8_t *secondary_frame_buffer = NULL;
+uint8_t *xga_frame_buffer = NULL;
 
 // Separate main and overlay layer into PSRAM
 uint8_t *primary_main_buffer = NULL;
 uint8_t *secondary_main_buffer = NULL;
 uint8_t *primary_overlay_buffer = NULL;
 uint8_t *secondary_overlay_buffer = NULL;
+uint8_t *xga_main_buffer = NULL;
+uint8_t *xga_overlay_buffer = NULL;
+
+// Buffer size is not strictly equals to resolution
+int primary_buffer_size;
+int secondary_buffer_size;
 
 static bool IRAM_ATTR i2s_controller_tx_callback(i2s_chan_handle_t handle, i2s_event_data_t *event, void *user_ctx)
 {
@@ -603,6 +610,42 @@ void display_set_power_down(bool power_down)
     gpio_write(GPIO_NUM_EXTEND | 10, !power_down);
 }
 
+
+void display_allocate_xga(display_orientation_t orientation)
+{
+    int xga_buffer_size = 512 * 384 / 4;
+    if (xga_frame_buffer == NULL)
+        xga_frame_buffer = (uint8_t*)heap_caps_calloc(xga_buffer_size, 1, MALLOC_CAP_INTERNAL);
+    if (xga_main_buffer == NULL)
+        xga_main_buffer = (uint8_t*)heap_caps_calloc(xga_buffer_size, 1, MALLOC_CAP_SPIRAM);
+    if (xga_overlay_buffer == NULL)
+        xga_overlay_buffer = (uint8_t*)heap_caps_calloc(xga_buffer_size, 1, MALLOC_CAP_SPIRAM);
+
+    // Remap buffers with orientation
+    primary_frame_buffer = xga_frame_buffer;
+    primary_main_buffer = xga_main_buffer;
+    primary_overlay_buffer = xga_overlay_buffer;
+
+    if (orientation != DISPLAY_ORIENTATION_VERTICAL_TILED)
+    {
+        primary_buffer_size = xga_buffer_size;
+        secondary_buffer_size = 0;
+        secondary_frame_buffer = NULL;
+        secondary_main_buffer = NULL;
+        secondary_overlay_buffer = NULL;
+    }
+    else
+    {
+        int vt_buffer_size = xga_buffer_size / 2;
+        primary_buffer_size = vt_buffer_size;
+        secondary_buffer_size = vt_buffer_size;
+
+        secondary_frame_buffer = &xga_frame_buffer[vt_buffer_size];
+        secondary_main_buffer = &xga_main_buffer[vt_buffer_size];
+        secondary_overlay_buffer = &xga_overlay_buffer[vt_buffer_size];
+    }
+}
+
 void display_control_init()
 {
     operate_hang_semaphore = xSemaphoreCreateMutex();
@@ -610,18 +653,31 @@ void display_control_init()
     gpio_write(DISP_GPIO, 1);
     display_settings_update();
     vTaskDelay(100 / portTICK_PERIOD_MS);
-    primary_frame_buffer = (uint8_t*)heap_caps_calloc(384 * 288 / 4, 1, MALLOC_CAP_INTERNAL);
-    secondary_frame_buffer = (uint8_t*)heap_caps_calloc(384 * 288 / 4, 1, MALLOC_CAP_INTERNAL);
-    primary_main_buffer = (uint8_t*)heap_caps_calloc(384 * 288 / 4, 1, MALLOC_CAP_SPIRAM);
-    secondary_main_buffer = (uint8_t*)heap_caps_calloc(384 * 288 / 4, 1, MALLOC_CAP_SPIRAM);
-    primary_overlay_buffer = (uint8_t*)heap_caps_calloc(384 * 288 / 4, 1, MALLOC_CAP_SPIRAM);
-    secondary_overlay_buffer = (uint8_t*)heap_caps_calloc(384 * 288 / 4, 1, MALLOC_CAP_SPIRAM);
+
+    if (primary_sync_info.format != DISPLAY_FORMAT_XGA &&
+        secondary_sync_info.format != DISPLAY_FORMAT_XGA)
+    {
+        primary_buffer_size = 384 * 288 / 4;
+        secondary_buffer_size = primary_buffer_size;
+        primary_frame_buffer = (uint8_t*)heap_caps_calloc(primary_buffer_size, 1, MALLOC_CAP_INTERNAL);
+        secondary_frame_buffer = (uint8_t*)heap_caps_calloc(secondary_buffer_size, 1, MALLOC_CAP_INTERNAL);
+        primary_main_buffer = (uint8_t*)heap_caps_calloc(primary_buffer_size, 1, MALLOC_CAP_SPIRAM);
+        secondary_main_buffer = (uint8_t*)heap_caps_calloc(secondary_buffer_size, 1, MALLOC_CAP_SPIRAM);
+        primary_overlay_buffer = (uint8_t*)heap_caps_calloc(primary_buffer_size, 1, MALLOC_CAP_SPIRAM);
+        secondary_overlay_buffer = (uint8_t*)heap_caps_calloc(secondary_buffer_size, 1, MALLOC_CAP_SPIRAM);
+    }
+    else
+    {
+        display_allocate_xga(wkc_settings_get_current()->display.orientation);
+    }
     DISPLAY_CLEAR_SCREEN(0);
     DISPLAY_CLEAR_SCREEN(1);
 
-    // Init sync info
     gpio_set_direction(PRIMARY_VSYNC_GPIO, GPIO_MODE_INPUT);
     gpio_set_direction(SECONDARY_VSYNC_GPIO, GPIO_MODE_INPUT);
+
+    // The sync info must be initialised once the buffers exist: the frame buffer
+    // pointer is copied into it and the I2S/vsync callbacks dereference it
     display_control_init_sync_info(&primary_sync_info, primary_frame_buffer,
                                    PRIMARY_VSYNC_GPIO, GPIO_INTR_POSEDGE);
     display_control_init_sync_info(&secondary_sync_info, secondary_frame_buffer,
@@ -629,6 +685,15 @@ void display_control_init()
 
     xTaskCreatePinnedToCore(display_control_polling_task, "display_control_polling_task",
                             4096, NULL, 10, NULL, 1);
+}
+
+// Size in bytes of the buffer plane of a screen: the clear and merge operate on
+// this size, not on the visible resolution
+int display_control_get_buffer_size(int screen_index)
+{
+    if (screen_index == 0) return primary_buffer_size;
+    if (screen_index == 1) return secondary_buffer_size;
+    return 0;
 }
 
 uint8_t* display_control_get_primary_frame_buffer()

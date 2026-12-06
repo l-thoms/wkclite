@@ -81,6 +81,7 @@ uint8_t* display_control_get_primary_main_buffer();
 uint8_t* display_control_get_secondary_main_buffer();
 uint8_t* display_control_get_primary_overlay_buffer();
 uint8_t* display_control_get_secondary_overlay_buffer();
+int display_control_get_buffer_size(int screen_index);
 void display_set_power_down(bool power_down);
 void display_control_get_formats(display_format_t *formats);
 void display_get_connectivity(bool *connectivity);

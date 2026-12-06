@@ -424,20 +424,26 @@ void ui_shell_mainloop(ui_shell_t *shell)
                                     wkc_settings_get_current()->display.orientation;
                 bool format_changed = memcmp(shell->formats, formats,
                                              sizeof(shell->formats));
+                bool orientation_changed = shell->orientation != new_orientation;
                 bool connectivity_changed = memcmp(shell->connectivity, connectivity,
                                                    sizeof(shell->connectivity));
                 bool force_refresh = false;
                 if (format_changed ||
-                    shell->orientation != new_orientation ||
+                    orientation_changed ||
                     queue_info.event_type == QUEUE_EVENT_REFRESH ||
                     connectivity_changed || popup_changed)
                 {
+                    if (format_changed || orientation_changed)
+                    {
+                        ui_shell_show_toast(shell, NULL, -1);
+                        display_clear_screen(0, true);
+                        display_clear_screen(1, true);
+                    }
                     if (format_changed || connectivity_changed)
                     {
                         display_invalidate_alignment();
                         display_wait_for_alignment();
                     }
-                    ui_shell_close_toast(shell);
                     if (!popup_show)
                     {
                         ui_page_on_refresh(current);

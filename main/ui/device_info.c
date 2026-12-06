@@ -24,7 +24,7 @@ void ui_device_info_on_show(ui_device_info_t *device_info)
     device_info->draw_request = true;
 }
 
-void ui_device_info_text_size_append(char *text, int *total_width, int *total_height)
+void ui_device_info_text_size_append(char *text, int *total_width, int *total_height, int max_width)
 {
     display_vector_t size;
     text_position_descriptor_t *descriptor = font_measure_text(text, DISPLAY_FORMAT_UNDEFINDED,
@@ -35,7 +35,7 @@ void ui_device_info_text_size_append(char *text, int *total_width, int *total_he
 }
 
 void ui_device_info_text_write_line(char *text, int draw_x, int *draw_y,
-                                    display_format_t formats[], display_orientation_t orientation)
+                                    display_format_t formats[], display_orientation_t orientation, int max_width)
 {
     display_vector_t size_raw, size_primary, size_secondary;
     int text_length;
@@ -143,27 +143,28 @@ void ui_device_info_on_draw(ui_device_info_t *device_info, display_format_t* for
     sprintf(protocol_version_combined, "%s: %s",protocol_version_title, protocol_version);
 
     int total_width = 0, total_height = 0;
+    int max_width = orientation == DISPLAY_ORIENTATION_HORIZONTAL ? 300 : 240;
 
-    ui_device_info_text_size_append(device_name_combined, &total_width, &total_height);
-    ui_device_info_text_size_append(owner_combined, &total_width, &total_height);
-    ui_device_info_text_size_append(character_combined, &total_width, &total_height);
-    ui_device_info_text_size_append(manufacturer_combined, &total_width, &total_height);
-    ui_device_info_text_size_append(personal_signature_combined, &total_width, &total_height);
-    ui_device_info_text_size_append(model_combined, &total_width, &total_height);
-    ui_device_info_text_size_append(mac_address_combined, &total_width, &total_height);
-    ui_device_info_text_size_append(protocol_version_combined, &total_width, &total_height);
+    ui_device_info_text_size_append(device_name_combined, &total_width, &total_height, max_width);
+    ui_device_info_text_size_append(owner_combined, &total_width, &total_height, max_width);
+    ui_device_info_text_size_append(character_combined, &total_width, &total_height, max_width);
+    ui_device_info_text_size_append(manufacturer_combined, &total_width, &total_height, max_width);
+    ui_device_info_text_size_append(personal_signature_combined, &total_width, &total_height, max_width);
+    ui_device_info_text_size_append(model_combined, &total_width, &total_height, max_width);
+    ui_device_info_text_size_append(mac_address_combined, &total_width, &total_height, max_width);
+    ui_device_info_text_size_append(protocol_version_combined, &total_width, &total_height, max_width);
 
     int draw_x = (logical_width - total_width) / 2;
     int draw_y = (logical_height - total_height) / 2 - 32;
 
-    ui_device_info_text_write_line(device_name_combined, draw_x, &draw_y, formats, orientation);
-    ui_device_info_text_write_line(owner_combined, draw_x, &draw_y, formats, orientation);
-    ui_device_info_text_write_line(character_combined, draw_x, &draw_y, formats, orientation);
-    ui_device_info_text_write_line(manufacturer_combined, draw_x, &draw_y, formats, orientation);
-    ui_device_info_text_write_line(personal_signature_combined, draw_x, &draw_y, formats, orientation);
-    ui_device_info_text_write_line(model_combined, draw_x, &draw_y, formats, orientation);
-    ui_device_info_text_write_line(mac_address_combined, draw_x, &draw_y, formats, orientation);
-    ui_device_info_text_write_line(protocol_version_combined, draw_x, &draw_y, formats, orientation);
+    ui_device_info_text_write_line(device_name_combined, draw_x, &draw_y, formats, orientation, max_width);
+    ui_device_info_text_write_line(owner_combined, draw_x, &draw_y, formats, orientation, max_width);
+    ui_device_info_text_write_line(character_combined, draw_x, &draw_y, formats, orientation, max_width);
+    ui_device_info_text_write_line(manufacturer_combined, draw_x, &draw_y, formats, orientation, max_width);
+    ui_device_info_text_write_line(personal_signature_combined, draw_x, &draw_y, formats, orientation, max_width);
+    ui_device_info_text_write_line(model_combined, draw_x, &draw_y, formats, orientation, max_width);
+    ui_device_info_text_write_line(mac_address_combined, draw_x, &draw_y, formats, orientation, max_width);
+    ui_device_info_text_write_line(protocol_version_combined, draw_x, &draw_y, formats, orientation, max_width);
 
     draw_y += 4;
     display_line_t separator = {

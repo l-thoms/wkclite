@@ -3,17 +3,14 @@
 #include "font_management.h"
 #include "display_common.h"
 
-#define DISPLAY_UPDATE_FULLSCREEN(index) do { \
-    display_update(index, DISPLAY_ORIENTATION_HORIZONTAL, &(display_rect_t) {       \
-    .x = 0, .y = 0, .width = DISPLAY_WIDTH_PAL, .height = DISPLAY_HEIGHT_PAL        \
-});} while (0)
+// Full refresh of a screen: merges the complete buffer (buffer size units), so
+// no part of the plane can be left behind
+#define DISPLAY_UPDATE_FULLSCREEN(index) display_update_all(index)
 
-#define DISPLAY_CLEAR_SCREEN(index) do {                                            \
-display_fill_rect(index, DISPLAY_ORIENTATION_HORIZONTAL, &(display_rect_t) {        \
-    .x = 0, .y = 0, .width = DISPLAY_WIDTH_PAL, .height = DISPLAY_HEIGHT_PAL        \
-}, DISPLAY_COLOR_TRANSPARENT);                                                      \
-DISPLAY_UPDATE_FULLSCREEN(index);                                                   \
-} while(0)
+// Clears the whole main layer of a screen, in buffer size units (never by
+// resolution), then merges the complete buffer into the frame buffer. The toast
+// layer is left untouched.
+#define DISPLAY_CLEAR_SCREEN(index) display_clear_screen(index, false)
 
 void display_rect_translate(display_rect_t *rect, int x, int y);
 void display_rect_expand(display_rect_t *rect, int x, int y);
@@ -27,6 +24,8 @@ display_line_t display_line_compensation(display_line_t *line, display_format_t 
 void display_set_pixel(int screen_index, display_orientation_t orientation, int x, int y,
                        display_color_t color);
 void display_update(int screen_index, display_orientation_t orientation, display_rect_t *range);
+void display_update_all(int screen_index);
+void display_clear_screen(int screen_index, bool clear_all);
 void display_fill_rect(int screen_index, display_orientation_t orientation, display_rect_t *rect,
                        display_color_t color);
 void display_fill_ellipse(int screen_index, display_orientation_t orientation, display_rect_t *rect,

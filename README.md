@@ -15,7 +15,7 @@ An analog binocular kigurumi vision enhancemnent project based on ESP32-S3 modul
 * BLE-Based communication protocol
 
 ## Todo
-- [ ] Full support for v0.3.0.0 protocol (drafting)
+- [x] Full support for v0.3.0.0 protocol
 - [ ] Add support for ECX334AF XGA panel and digital camera
 - [ ] I2C-controlled EM lock
 - [ ] Optional temperature control ADC support by replacing magnetic detection

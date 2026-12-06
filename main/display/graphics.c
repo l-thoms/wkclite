@@ -427,6 +427,63 @@ void display_update(int screen_index, display_orientation_t orientation, display
     }
 }
 
+// Merges the complete buffer (in uint16 groups, i.e. buffer size units) instead of
+// a resolution rectangle: nothing of the plane is left behind
+void display_update_all(int screen_index)
+{
+    display_control_record_operate_time();
+    if (image_cache)
+    {
+        free(image_cache);
+        image_cache = NULL;
+        image_cache_size = 0;
+        image_cache_name[0] = '\0';
+    }
+    uint16_t *buffer_main, *buffer_overlay, *buffer;
+    if (screen_index == 0)
+    {
+        buffer_main = (uint16_t*)display_control_get_primary_main_buffer();
+        buffer_overlay = (uint16_t*)display_control_get_primary_overlay_buffer();
+        buffer = (uint16_t*)display_control_get_primary_frame_buffer();
+    }
+    else
+    {
+        buffer_main = (uint16_t*)display_control_get_secondary_main_buffer();
+        buffer_overlay = (uint16_t*)display_control_get_secondary_overlay_buffer();
+        buffer = (uint16_t*)display_control_get_secondary_frame_buffer();
+    }
+    int buffer_size = display_control_get_buffer_size(screen_index);
+    if (buffer_main == NULL || buffer_overlay == NULL || buffer == NULL ||
+        buffer_size <= 0)
+        return;
+    // buffer_size bytes hold buffer_size * 4 pixels (2 bits each)
+    display_update_span(buffer_main, buffer_overlay, buffer, 0, buffer_size * 4);
+}
+
+// Clears the whole main layer without going through rectangle drawing. The toast
+// layer is intentionally left untouched.
+void display_clear_screen(int screen_index, bool clear_all)
+{
+    uint8_t *main_buffer = screen_index == 0 ?
+        display_control_get_primary_main_buffer() :
+        display_control_get_secondary_main_buffer();
+    int buffer_size = display_control_get_buffer_size(screen_index);
+    if (main_buffer == NULL || buffer_size <= 0) return;
+    // 0x55 repeats DISPLAY_COLOR_TRANSPARENT (0b01) over every pixel
+    memset(main_buffer, 0x55, buffer_size);
+    if (clear_all)
+    {
+        uint8_t *overlay_buffer = screen_index == 0 ?
+            display_control_get_primary_overlay_buffer() :
+            display_control_get_secondary_overlay_buffer();
+        if (overlay_buffer != NULL && buffer_size > 0)
+        {
+            memset(overlay_buffer, 0x55, buffer_size);
+        }
+    }
+    display_update_all(screen_index);
+}
+
 void display_fill_rect(int screen_index, display_orientation_t orientation, display_rect_t *rect,
                        display_color_t color)
 {
@@ -450,23 +507,16 @@ void display_fill_rect(int screen_index, display_orientation_t orientation, disp
     }
     else
     {
-        // Groups run along y, from the bottom of a group upwards
+        // Groups run along y, from the bottom of a group upwards. Same structure
+        // as the horizontal branch: unaligned head, one stripe per 8 pixels, then
+        // the unaligned tail. All row lengths are a multiple of 8, so a group
+        // never crosses a row end and every y with (y % 8) == 0 starts a group.
         for (int x = x0; x < x1; x++)
         {
             int y = y0;
-            while (y < y1)
-            {
-                if (stripe != NULL && (y % 8) == 7 && y - 7 >= y0 && y < y1)
-                {
-                    stripe(screen_index, x, y, color);
-                    y++;
-                }
-                else
-                {
-                    plot(screen_index, x, y, color);
-                    y++;
-                }
-            }
+            for (; y < y1 && (y % 8) != 0; y++) plot(screen_index, x, y, color);
+            for (; stripe != NULL && y + 8 <= y1; y += 8) stripe(screen_index, x, y, color);
+            for (; y < y1; y++) plot(screen_index, x, y, color);
         }
     }
 }

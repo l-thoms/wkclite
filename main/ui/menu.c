@@ -326,7 +326,6 @@ static void ui_menu_on_draw(ui_menu_t *menu, display_format_t *formats, display_
     {
         DISPLAY_CLEAR_SCREEN(0);
         DISPLAY_CLEAR_SCREEN(1);
-        ui_shell_show_toast(menu->base.parent, NULL, 0);
         display_rect_t menu_border_rect;
         if (orientation == DISPLAY_ORIENTATION_HORIZONTAL)
             menu_border_rect = (display_rect_t) {
