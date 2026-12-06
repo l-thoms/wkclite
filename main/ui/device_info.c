@@ -28,7 +28,7 @@ void ui_device_info_text_size_append(char *text, int *total_width, int *total_he
 {
     display_vector_t size;
     text_position_descriptor_t *descriptor = font_measure_text(text, DISPLAY_FORMAT_UNDEFINDED,
-                                             300, NULL, &size);
+                                             max_width, NULL, &size);
     *total_width = size.x > *total_width ? size.x : *total_width;
     *total_height += size.y;
     free(descriptor);
@@ -40,12 +40,12 @@ void ui_device_info_text_write_line(char *text, int draw_x, int *draw_y,
     display_vector_t size_raw, size_primary, size_secondary;
     int text_length;
     text_position_descriptor_t *descriptor_raw = font_measure_text(text,
-                               DISPLAY_FORMAT_UNDEFINDED, 300,
+                               DISPLAY_FORMAT_UNDEFINDED, max_width,
                                &text_length, &size_raw);
     text_position_descriptor_t *descriptor_primary = font_measure_text(text, formats[0],
-                               300, NULL, &size_primary);
+                               max_width, NULL, &size_primary);
     text_position_descriptor_t *descriptor_secondary = font_measure_text(text, formats[1],
-                               300, NULL, &size_secondary);
+                               max_width, NULL, &size_secondary);
     display_vector_t draw_coordinate_primary = display_coordinate_compensation(draw_x, *draw_y,
                                                formats[0]);
     display_vector_t draw_coordinate_secondary = display_coordinate_compensation(draw_x, *draw_y,
